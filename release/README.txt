@@ -1,4 +1,5 @@
 Roaming Fish Previews v0.15.2
+Author: catalystwyrm
 
 Requirements:
 - STORY OF SEASONS: Grand Bazaar (Steam)

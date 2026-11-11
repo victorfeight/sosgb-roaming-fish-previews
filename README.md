@@ -1,5 +1,7 @@
 # Roaming Fish Previews
 
+By **catalystwyrm**.
+
 Animal Crossing-inspired fishing for **STORY OF SEASONS: Grand Bazaar** on PC.
 Fish shadows swim around each pool before you cast, approach your bobber,
 and nibble before the game's fishing minigame begins.
