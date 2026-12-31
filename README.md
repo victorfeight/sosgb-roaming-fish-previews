@@ -1,4 +1,4 @@
-# Roaming Fish Previews
+# Living Waters
 
 By **catalystwyrm**.
 
@@ -13,18 +13,69 @@ and nibble before the game's fishing minigame begins.
 - Swimming includes body bending, gradual turning, and acceleration.
 - Caught fish recover slowly so you can gradually drain a pond.
 
+## Bites and misses
+
+Watch for the game's reel cue. Each targeted cast rolls one to four splashes
+with equal odds, including the final bite. A fish can take the hook immediately.
+The shadow uses the rod's timer, backs off after each test splash and hands
+over to the native fishing animation on the final bite.
+
+If the reel window expires, the cast ends. Missed and cancelled fish swim away
+for 1.45 seconds and then become available again. Only landed catches use
+the two-minute recovery timer.
+
+Under `[BiteBehavior]`, set `MinimumBites` and `MaximumBites` from 1 to 4.
+Set both to 1 for an immediate take on the first splash. These replace
+`MinimumFakeNibbles` and `MaximumFakeNibbles`. `NibbleCycleSeconds` adjusts
+shadow movement. The game controls splash spacing and reel timing.
+`EscapeSeconds` controls how long a fleeing fish is unavailable.
+
+## Catch celebrations
+
+Roaming schools, catch scaling and celebrations share one plugin and one config.
+The filename and plugin ID stay the same for upgrades. Close the game and
+move any old ReadableFishShadows or LivingWaters.CatchReveals DLLs outside
+BepInEx/plugins before installing. The optional 360 Fishing Input plugin is independent.
+
+Set `Mode` under `[Catch]` and restart. The game keeps first discoveries and
+largest records in every mode.
+
+| Mode | Extra celebrations |
+|---|---|
+| EveryCatch (default) | Every repeat fish, including ties |
+| Records | Only a new smallest size for that species this session |
+| Vanilla | None |
+
+The first fish of each species establishes a session baseline. Loading a save
+or restarting clears the lows. Set `EnglishText = false` for the game's native
+wording without the session-low caption. Set `ScaleBySizeAndRarity = false`
+to keep the original catch scale. These settings leave the pool sizes and
+two-minute recovery interval alone.
+
+On the inspected PC build the plugin requests the game's original hold-up
+sequence by overriding one presentation lookup before the history update.
+An unknown GameAssembly build disables extra reveals. Other mods that alter
+win handling or fishing history may conflict. The 0.18.0 bite changes have
+passed offline tests. In-game timing still needs verification.
+
 ## Install
 
 1. Install and initialize **BepInEx 6 Unity IL2CPP x64** for the game.
    The old `6.0.0-pre.1` release is unsuitable.
-2. Close the game and download `RoamingFishPreviews-v0.15.2.zip` from
-   [Releases](https://github.com/victorfeight/sosgb-roaming-fish-previews/releases).
+2. Close the game and back up your config. Download [RoamingFishPreviews-v0.18.0.zip](https://github.com/victorfeight/sosgb-roaming-fish-previews/releases/download/v0.18.0/RoamingFishPreviews-v0.18.0.zip).
 3. Extract it into the game directory and merge the `BepInEx` folder.
 
-The log should show `Roaming Fish Previews 0.15.2 loaded`.
+The log should show `Living Waters 0.18.0 loaded`.
 Settings are in `BepInEx/config/com.vic.sosgb.roamingfishpreviews.cfg`.
-The preset uses 4-12 fish per pool, up to 18 loaded visuals, and recovery
-of one missing fish per pool every 120 seconds.
+The preset uses 2-4 fish per pool, up to 6 loaded visuals, and recovery
+of one missing fish per nearby pool every 120 seconds. Replace the old preset
+or update the Population section to get these values on an existing install.
+The new load and unload distances are 16 and 23 metres.
+
+For diagnostics, turn on `PerformanceLog` under Diagnostics. Once a minute
+the plugin reports mean and peak population update times in `LogOutput.log`.
+These timings exclude rendering, asynchronous prefab callbacks and separate
+fishing hooks. Use `VerboseTrace` only for per-event debugging.
 
 To uninstall, remove `BepInEx/plugins/RoamingFishPreviews` and its config.
 The mod does not write saves or change original game assets.
@@ -53,3 +104,12 @@ powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1
 [Technical notes](docs/FISH_SHADOW_FINDINGS.md) explain the fishing integration.
 Unofficial fan mod; not affiliated with Marvelous. See [code license](LICENSE-CODE)
 and [credits](CREDITS.md).
+
+## Offline checks
+
+Run `dotnet run -c Release --project tests/Bites` for simulated rod timing and misses.
+Run `dotnet run -c Release --project tests/Catches` for modes, records and scaling.
+Run `dotnet run -c Release --project tests/Performance` with .NET 6 installed.
+To test the five local meshes, append `-- "path/to/meshes"`. This checks the
+population curve, recovery schedule and swim equations. The microbenchmark
+measures only the wave calculation. In-game performance requires a game run.

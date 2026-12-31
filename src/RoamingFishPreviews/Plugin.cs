@@ -7,16 +7,20 @@ using BepInEx.Unity.IL2CPP;
 using BokuMono;
 using BokuMono.Data;
 using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using UnityEngine;
 
 namespace RoamingFishPreviews;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
-public sealed class Plugin : BasePlugin
+[BepInDependency("com.vic.sosgb.readablefishshadows", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.vic.sosgb.catchreveals", BepInDependency.DependencyFlags.SoftDependency)]
+public sealed partial class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.vic.sosgb.roamingfishpreviews";
-    public const string PluginName = "Roaming Fish Previews";
-    public const string PluginVersion = "0.15.2";
+    public const string PluginName = "Living Waters";
+    public const string PluginVersion = "0.18.0";
 
     private sealed class ExtractedMeshData
     {
@@ -30,20 +34,20 @@ public sealed class Plugin : BasePlugin
     {
         public Mesh Mesh;
         public Vector3[] RestVertices;
-        public Vector3[] WorkingVertices;
+        public Il2CppStructArray<Vector3> WorkingVertices;
         public Vector3[] RestNormals;
-        public Vector3[] WorkingNormals;
-        public bool LongAxisIsY;
-        public float MinimumAxis;
+        public Il2CppStructArray<Vector3> WorkingNormals;
+        public SwimWave[] Waves;
         public float AxisLength;
     }
 
     private sealed class Habitat
     {
-        public FieldAttributeParam Layer;
         public uint GroupId;
-        public readonly List<int> AreaIndices = new();
-        public readonly List<int> SpawnAreaIndices = new();
+        public readonly Dictionary<(int X, int Y), Vector3> Centers = new();
+        public readonly Dictionary<(int X, int Y), Vector3> Water = new();
+        public readonly List<Vector2Int> SpawnCells = new();
+        public float NextSpawnAttempt;
         public float NearestDistanceSquared = float.MaxValue;
         public bool SchoolInitialized;
         public int SchoolCapacity;
@@ -65,20 +69,22 @@ public sealed class Plugin : BasePlugin
         public Mesh OwnedMesh;
         public GameObject NativeObject;
         public float Phase;
+        public float NextFlexTime;
+        public float LastFlexTime;
+        public float LastMotionTime;
+        public float NextMotionTime;
+        public Transform Root;
+        public int VisualId;
+        public float PriorityDistance;
+        public bool KeepLoaded;
         public float Heading;
         public string PositionSource;
         public float TargetLength;
         public bool Pursuing;
-        public bool ReachedBobber;
         public Vector3 PursuitTarget;
-        public int FakeNibbleCount;
-        public float BiteSequenceStart;
-        public Vector3 BiteDirection;
+        public BiteSequence Bites;
         public Vector3 NibbleRetreatPoint;
-        public bool FinalBiteReady;
         public bool SwimmingAway;
-        public Vector3 EscapeDirection;
-        public float EscapeEndTime;
         public Vector3 Velocity;
         public Vector3 SwimTarget;
         public float NextSwimDecision;
@@ -110,8 +116,8 @@ public sealed class Plugin : BasePlugin
     private static ConfigEntry<float> _selectionRadius;
     private static ConfigEntry<float> _approachSpeed;
     private static ConfigEntry<float> _biteDistance;
-    private static ConfigEntry<int> _minimumFakeNibbles;
-    private static ConfigEntry<int> _maximumFakeNibbles;
+    private static ConfigEntry<int> _minimumBites;
+    private static ConfigEntry<int> _maximumBites;
     private static ConfigEntry<float> _nibbleCycleSeconds;
     private static ConfigEntry<float> _nibbleRetreatDistance;
     private static ConfigEntry<float> _escapeSeconds;
@@ -127,6 +133,17 @@ public sealed class Plugin : BasePlugin
     private static ConfigEntry<float> _splashScatterRadius;
     private static ConfigEntry<bool> _strictFiniteMode;
     private static ConfigEntry<bool> _verboseTrace;
+    private static ConfigEntry<bool> _performanceLog;
+    private static long _tickSum, _tickMax;
+    private static int _tickCount, _flexCount, _scanCount;
+    private static float _nextPerformanceLog;
+    private static uint _fieldId;
+    private static float _nextConditionCheck;
+    private static bool _dryField;
+    private static bool _dryCandidate;
+    private static readonly List<Preview> Nearby = new();
+    private static readonly Queue<Preview> PendingVisuals = new();
+    private static readonly (int X, int Y)[] Directions = { (-1, 0), (1, 0), (0, 1), (0, -1) };
     private static BepInEx.Logging.ManualLogSource _log;
 
     private static readonly List<Preview> Previews = new();
@@ -144,7 +161,6 @@ public sealed class Plugin : BasePlugin
     private static bool _populationInitialized;
     private static bool _reservationInjected;
     private static bool _catchConfirmed;
-    private static bool _strictHoldLogged;
     private static Preview _reservedPreview;
     private static FishingMasterData _reservedMaster;
     private static int _loggedReadyGeneration = -1;
@@ -161,15 +177,15 @@ public sealed class Plugin : BasePlugin
     {
         _enabled = Config.Bind("General", "Enabled", true,
             "Show pre-cast roaming fish silhouettes in currently valid fishing habitats.");
-        _populationSize = Config.Bind("Population", "VisibleFish", 18,
+        _populationSize = Config.Bind("Population", "VisibleFish", 6,
             "Maximum number of fish visuals kept loaded near the player (1-32).");
-        _minimumSchoolSize = Config.Bind("Population", "MinimumFishPerPool", 4,
+        _minimumSchoolSize = Config.Bind("Population", "MinimumFishPerPool", 2,
             "Minimum finite school created when a fishing pool is first approached (1-12).");
-        _maximumSchoolSize = Config.Bind("Population", "MaximumFishPerPool", 12,
+        _maximumSchoolSize = Config.Bind("Population", "MaximumFishPerPool", 4,
             "Maximum finite school for the largest fishing pools (1-24).");
-        _poolLoadDistance = Config.Bind("Population", "PoolLoadDistance", 26f,
+        _poolLoadDistance = Config.Bind("Population", "PoolLoadDistance", 16f,
             "Distance in metres at which an unvisited pool creates and loads its finite school.");
-        _poolUnloadDistance = Config.Bind("Population", "PoolUnloadDistance", 38f,
+        _poolUnloadDistance = Config.Bind("Population", "PoolUnloadDistance", 23f,
             "Distance in metres at which a visited pool unloads visuals but keeps its fish state.");
         _respawnSeconds = Config.Bind("Population", "RespawnSeconds", 120f,
             "Seconds after a catch before that pool recovers one fish; replacements are staggered.");
@@ -197,16 +213,16 @@ public sealed class Plugin : BasePlugin
             "How quickly the nearest targeted silhouette swims to the bobber.");
         _biteDistance = Config.Bind("Gameplay", "BiteDistance", 0.20f,
             "Distance from the bobber at which the visible nibble sequence begins.");
-        _minimumFakeNibbles = Config.Bind("BiteBehavior", "MinimumFakeNibbles", 1,
-            "Minimum number of visible test bites before the final committed bite.");
-        _maximumFakeNibbles = Config.Bind("BiteBehavior", "MaximumFakeNibbles", 3,
-            "Maximum number of visible test bites before the final committed bite.");
+        _minimumBites = Config.Bind("BiteBehavior", "MinimumBites", 1,
+            "Minimum total splashes, including the reel cue (1-4).");
+        _maximumBites = Config.Bind("BiteBehavior", "MaximumBites", 4,
+            "Maximum total splashes, including the reel cue (1-4).");
         _nibbleCycleSeconds = Config.Bind("BiteBehavior", "NibbleCycleSeconds", 0.78f,
-            "Duration of each approach-and-back-off test bite.");
+            "Shadow movement duration. The rod sets the time between splashes.");
         _nibbleRetreatDistance = Config.Bind("BiteBehavior", "NibbleRetreatDistance", 0.28f,
             "How far the fish backs away from the bobber between test bites.");
         _escapeSeconds = Config.Bind("BiteBehavior", "EscapeSeconds", 1.45f,
-            "How long a missed or cancelled target remains visible while escaping.");
+            "Seconds a missed or cancelled fish escapes before it can be targeted again.");
         _escapeSpeed = Config.Bind("BiteBehavior", "EscapeSpeed", 1.8f,
             "Swimming speed of a missed or cancelled fish as it leaves.");
         _scatterRadius = Config.Bind("SchoolReaction", "ScatterRadius", 3.25f,
@@ -231,20 +247,22 @@ public sealed class Plugin : BasePlugin
             "Only a displayed fish reaching the bobber may release the native bite lottery.");
         _verboseTrace = Config.Bind("Diagnostics", "VerboseTrace", false,
             "Log population construction and preview-to-catch reservations.");
+        _performanceLog = Config.Bind("Diagnostics", "PerformanceLog", false,
+            "Once a minute, log main population tick cost (excludes rendering and asynchronous prefab callbacks).");
         _log = Log;
         _meshPayloadRoot = Path.Combine(
             Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty,
             "meshes"
         );
 
-        new Harmony(PluginGuid).PatchAll(typeof(Patches));
+        var harmony = new Harmony(PluginGuid);
+        harmony.PatchAll(typeof(Patches));
+        ConfigureCatches(harmony);
         _log.LogInfo(
             $"{PluginName} {PluginVersion} loaded; native fish shadows use head-anchored flex; " +
             "optional locally generated mesh payloads enable it for every shadow class."
         );
     }
-
-    private static bool IsActualFish(uint itemId) => itemId >= 114000u && itemId <= 114199u;
 
     private static uint ActiveFieldId(FieldManager field)
     {
@@ -306,7 +324,7 @@ public sealed class Plugin : BasePlugin
 
     private static void ReportState(string state)
     {
-        if (state == _diagnosticState)
+        if (!_verboseTrace.Value || state == _diagnosticState)
             return;
         _diagnosticState = state;
         _log.LogInfo($"STATE {state}");
@@ -321,45 +339,95 @@ public sealed class Plugin : BasePlugin
 
         if (!_enabled.Value)
         {
-            if (Previews.Count > 0)
+            if (_conditionSignature.Length != 0 || _fishingActive)
                 ClearPopulation();
             return;
         }
 
-        if (_fishingActive)
+        if (!_performanceLog.Value)
         {
-            UpdatePreviewMotion();
-            ReportState("paused while fishing");
+            UpdatePopulation();
             return;
         }
+        long start = Stopwatch.GetTimestamp();
+        UpdatePopulation();
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        _tickSum += elapsed;
+        _tickMax = Math.Max(_tickMax, elapsed);
+        if (++_tickCount == 1)
+            _nextPerformanceLog = Time.realtimeSinceStartup + 60f;
+        else if (Time.realtimeSinceStartup >= _nextPerformanceLog)
+        {
+            double ms = 1000.0 / Stopwatch.Frequency;
+            _log.LogInfo($"PERF population tick mean={ms * _tickSum / _tickCount:F3}ms " +
+                $"max={ms * _tickMax:F3}ms ticks={_tickCount} scans={_scanCount} " +
+                $"flexes={_flexCount} loaded={CountLoadedVisuals()}");
+            _tickSum = _tickMax = 0;
+            _tickCount = _scanCount = _flexCount = 0;
+        }
+    }
+
+    private static bool CheckConditions(float now, bool force)
+    {
+        uint id = ActiveFieldId(FieldManager.Instance);
+        if (id == 0)
+        {
+            if (_fieldId != 0)
+                ClearPopulation();
+            return false;
+        }
+        if (!force && id == _fieldId && now < _nextConditionCheck)
+            return _conditionSignature.Length != 0;
 
         string signature = CurrentSignature(out string waitingFor);
         if (string.IsNullOrEmpty(signature))
         {
-            ReportState($"waiting for {waitingFor}");
-            return;
+            if (id != _fieldId)
+                ClearPopulation();
+            if (_verboseTrace.Value)
+                ReportState($"waiting for {waitingFor}");
+            return false;
         }
-
         if (signature != _conditionSignature)
         {
             ClearPopulation();
             _conditionSignature = signature;
-            _nextRefreshTime = Time.time + 0.05f;
-            ReportState($"conditions ready ({signature})");
+            _fieldId = id;
+            _nextRefreshTime = now + 0.05f;
         }
+        _nextConditionCheck = now + 0.5f;
+        return true;
+    }
 
-        UpdatePreviewMotion();
-        UpdateRunningDisturbance();
-        if (Time.time < _nextRefreshTime || _buildingPopulation)
+    private static void UpdatePopulation()
+    {
+        float now = Time.time;
+        if (_fishingActive)
+        {
+            UpdatePreviewMotion();
+            return;
+        }
+        if (!CheckConditions(now, false) || _dryField)
+            return;
+
+        if (Previews.Count != 0)
+        {
+            UpdatePreviewMotion();
+            UpdateRunningDisturbance();
+        }
+        if (now < _nextRefreshTime || _buildingPopulation)
             return;
 
         if (!_populationInitialized)
             InitializePoolTopology();
-        if (_populationInitialized && Time.time >= _nextPoolScanTime)
+        if (_populationInitialized && now >= _nextPoolScanTime)
         {
-            _nextPoolScanTime = Time.time + 0.35f;
+            _nextPoolScanTime = now + 0.5f;
             RefreshNearbyPools();
         }
+        // Avoid allocating all prefabs, materials and meshes in the same frame.
+        if (PendingVisuals.Count > 0)
+            CreateProceduralPreview(PendingVisuals.Dequeue());
     }
 
     private static void InitializePoolTopology()
@@ -386,13 +454,18 @@ public sealed class Plugin : BasePlugin
                 _nextRefreshTime = Time.time + 0.75f;
                 return;
             }
-            CollectHabitats(field);
+            bool complete = CollectHabitats(field);
             if (Habitats.Count == 0)
             {
+                // Only cache a populated, loaded attribute table. Empty/late
+                // data retries, and a cast always rechecks a negative result.
+                _dryField = complete && _dryCandidate;
+                _dryCandidate = complete;
                 ReportState($"no FishingPossible habitats for field={fieldId}");
                 _nextRefreshTime = Time.time + 3f;
                 return;
             }
+            _dryField = false;
             _populationInitialized = true;
             _nextPoolScanTime = 0f;
             ReportState($"pool topology ready ({Habitats.Count} pools, field={fieldId})");
@@ -421,107 +494,63 @@ public sealed class Plugin : BasePlugin
         );
         int loadedLimit = Math.Max(1, Math.Min(32, _populationSize.Value));
 
-        for (int index = 0; index < Habitats.Count; index++)
+        float now = Time.time;
+        _scanCount++;
+        foreach (Habitat habitat in Habitats)
         {
-            Habitat habitat = Habitats[index];
-            habitat.NearestDistanceSquared = DistanceToPoolSquared(habitat, _populationOrigin);
-            float distance = Mathf.Sqrt(habitat.NearestDistanceSquared);
-            if (!habitat.SchoolInitialized && distance <= loadDistance)
-                CreateSchool(habitat);
-
-            if (!habitat.SchoolInitialized)
+            float nearest = float.MaxValue;
+            foreach (Vector3 center in habitat.Centers.Values)
+                nearest = Math.Min(nearest, HorizontalSquared(center, _populationOrigin));
+            habitat.NearestDistanceSquared = nearest;
+            if (nearest > loadDistance * loadDistance)
                 continue;
-            if (distance <= loadDistance &&
-                Time.time >= habitat.NextRespawnTime &&
-                CountSchoolFish(habitat) < habitat.SchoolCapacity)
+            if (!habitat.SchoolInitialized)
             {
-                if (TryCreateSchoolFish(habitat, FishManager.Instance))
-                {
-                    habitat.NextRespawnTime = Time.time +
-                        Mathf.Clamp(_respawnSeconds.Value, 15f, 600f);
-                    _log.LogInfo(
-                        $"POOL recovered one fish group={habitat.GroupId}; " +
-                        $"school={CountSchoolFish(habitat)}/{habitat.SchoolCapacity}."
-                    );
-                }
-                else
-                    habitat.NextRespawnTime = Time.time + 5f;
+                if (now >= habitat.NextSpawnAttempt)
+                    CreateSchool(habitat);
+                continue;
             }
-            if (distance > unloadDistance)
+            if (now < habitat.NextRespawnTime)
+                continue;
+            if (CountSchoolFish(habitat) >= habitat.SchoolCapacity)
+                habitat.NextRespawnTime = float.MaxValue;
+            else if (TryCreateSchoolFish(habitat, FishManager.Instance))
             {
-                int unloaded = UnloadPoolVisuals(habitat);
-                if (unloaded > 0 && _verboseTrace.Value)
-                    _log.LogInfo(
-                        $"POOL visuals unloaded group={habitat.GroupId} count={unloaded} " +
-                        $"distance={distance:0.0}m; finite school state retained."
-                    );
+                habitat.NextRespawnTime = CountSchoolFish(habitat) >= habitat.SchoolCapacity
+                    ? float.MaxValue : SchoolPolicy.Recovery(now, _respawnSeconds.Value);
+                if (_verboseTrace.Value)
+                    _log.LogInfo($"POOL recovered one fish group={habitat.GroupId}.");
             }
+            else
+                habitat.NextRespawnTime = now + 5f;
         }
 
-        List<Habitat> loadCandidates = new();
-        for (int index = 0; index < Habitats.Count; index++)
-            if (Habitats[index].SchoolInitialized &&
-                Habitats[index].NearestDistanceSquared <= loadDistance * loadDistance)
-                loadCandidates.Add(Habitats[index]);
-        loadCandidates.Sort((left, right) =>
-            left.NearestDistanceSquared.CompareTo(right.NearestDistanceSquared));
-
-        int missingNearbyVisuals = 0;
-        for (int index = 0; index < Previews.Count; index++)
-            if (Previews[index].Object == null &&
-                loadCandidates.Contains(Previews[index].Habitat))
-                missingNearbyVisuals++;
-        int availableVisualSlots = Math.Max(0, loadedLimit - CountLoadedVisuals());
-        if (missingNearbyVisuals > availableVisualSlots)
+        // A distant pool must not occupy every slot when the player reaches
+        // another shore. Prefer already loaded fish within a 2 m margin.
+        Nearby.Clear();
+        PendingVisuals.Clear();
+        foreach (Preview fish in Previews)
         {
-            List<Habitat> staleLoadedPools = new();
-            for (int index = 0; index < Habitats.Count; index++)
-                if (Habitats[index].SchoolInitialized &&
-                    Habitats[index].NearestDistanceSquared > loadDistance * loadDistance)
-                    staleLoadedPools.Add(Habitats[index]);
-            staleLoadedPools.Sort((left, right) =>
-                right.NearestDistanceSquared.CompareTo(left.NearestDistanceSquared));
-            for (int index = 0;
-                index < staleLoadedPools.Count &&
-                missingNearbyVisuals > availableVisualSlots;
-                index++)
-            {
-                availableVisualSlots += UnloadPoolVisuals(staleLoadedPools[index]);
-            }
+            fish.KeepLoaded = false;
+            bool loaded = fish.Object != null;
+            float distance = fish.Habitat.NearestDistanceSquared;
+            float range = loaded ? unloadDistance : loadDistance;
+            if (!fish.SwimmingAway && distance > range * range)
+                continue;
+            fish.PriorityDistance = fish.SwimmingAway ? float.MinValue :
+                MathF.Sqrt(HorizontalSquared(fish.WaterPoint, _populationOrigin)) - (loaded ? 2f : 0f);
+            Nearby.Add(fish);
         }
-        for (int index = 0; index < loadCandidates.Count; index++)
-            LoadPoolVisuals(loadCandidates[index], loadedLimit);
-
-        int loaded = CountLoadedVisuals();
-        int initialized = 0;
-        for (int index = 0; index < Habitats.Count; index++)
-            if (Habitats[index].SchoolInitialized)
-                initialized++;
-        ReportState(
-            $"nearby pools active ({loaded} loaded fish, {initialized}/{Habitats.Count} schools initialized)"
-        );
-    }
-
-    private static float DistanceToPoolSquared(Habitat habitat, Vector3 point)
-    {
-        float nearest = float.MaxValue;
-        for (int index = 0; index < habitat.AreaIndices.Count; index++)
-        {
-            Vector2Int grid = habitat.Layer.FieldData.ToGridPosition(habitat.AreaIndices[index]);
-            Vector3 world = GridWorldPosition(habitat.Layer.FieldData, grid);
-            float dx = world.x - point.x;
-            float dz = world.z - point.z;
-            nearest = Math.Min(nearest, dx * dx + dz * dz);
-        }
-        return nearest;
-    }
-
-    private static int CalculateSchoolCapacity(int cells)
-    {
-        int minimum = Math.Max(1, Math.Min(12, _minimumSchoolSize.Value));
-        int maximum = Math.Max(minimum, Math.Min(24, _maximumSchoolSize.Value));
-        int scaled = Mathf.RoundToInt(2f + 0.65f * Mathf.Sqrt(Math.Max(1, cells)));
-        return Math.Max(minimum, Math.Min(maximum, scaled));
+        Nearby.Sort(static (a, b) => a.PriorityDistance.CompareTo(b.PriorityDistance));
+        int wanted = Math.Min(loadedLimit, Nearby.Count);
+        for (int i = 0; i < wanted; i++)
+            Nearby[i].KeepLoaded = true;
+        foreach (Preview fish in Previews)
+            if (!fish.KeepLoaded && fish.Object != null)
+                ReleasePreviewVisual(fish);
+        for (int i = 0; i < wanted; i++)
+            if (Nearby[i].Object == null)
+                PendingVisuals.Enqueue(Nearby[i]);
     }
 
     private static void CreateSchool(Habitat habitat)
@@ -530,32 +559,29 @@ public sealed class Plugin : BasePlugin
         if (fish == null)
             return;
 
-        habitat.SpawnAreaIndices.Clear();
-        List<(int AreaIndex, float DistanceSquared)> ranked = new(habitat.AreaIndices.Count);
-        for (int index = 0; index < habitat.AreaIndices.Count; index++)
+        habitat.NextSpawnAttempt = Time.time + 5f;
+        if (habitat.SpawnCells.Count == 0)
         {
-            int areaIndex = habitat.AreaIndices[index];
-            Vector2Int grid = habitat.Layer.FieldData.ToGridPosition(areaIndex);
-            Vector3 world = GridWorldPosition(habitat.Layer.FieldData, grid);
-            float dx = world.x - _populationOrigin.x;
-            float dz = world.z - _populationOrigin.z;
-            ranked.Add((areaIndex, dx * dx + dz * dz));
+            var ranked = new List<(Vector2Int Grid, float Distance)>(habitat.Centers.Count);
+            foreach (var cell in habitat.Centers)
+                ranked.Add((new Vector2Int(cell.Key.X, cell.Key.Y),
+                    HorizontalSquared(cell.Value, _populationOrigin)));
+            ranked.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
+            int localCells = Math.Min(128, ranked.Count);
+            for (int i = 0; i < localCells; i++)
+                habitat.SpawnCells.Add(ranked[i].Grid);
         }
-        ranked.Sort((left, right) => left.DistanceSquared.CompareTo(right.DistanceSquared));
-        int localCells = Math.Min(128, ranked.Count);
-        for (int index = 0; index < localCells; index++)
-            habitat.SpawnAreaIndices.Add(ranked[index].AreaIndex);
 
-        habitat.SchoolCapacity = CalculateSchoolCapacity(habitat.AreaIndices.Count);
+        habitat.SchoolCapacity = SchoolPolicy.Capacity(habitat.Centers.Count,
+            _minimumSchoolSize.Value, _maximumSchoolSize.Value);
         int created = 0;
         int waterRejected = 0;
         int spacingRejected = 0;
         int lotteryRejected = 0;
-        int attempts = Math.Max(40, habitat.SchoolCapacity * 35);
+        int attempts = Math.Max(12, habitat.SchoolCapacity * 5);
         while (created < habitat.SchoolCapacity && attempts-- > 0)
         {
-            int before = Previews.Count;
-            if (!TryChooseWaterPoint(habitat, out _, out Vector3 waterPoint))
+            if (!TryChooseWaterPoint(habitat, out Vector2Int grid, out Vector3 waterPoint))
             {
                 waterRejected++;
                 continue;
@@ -565,33 +591,33 @@ public sealed class Plugin : BasePlugin
                 spacingRejected++;
                 continue;
             }
-            if (!TryCreateSchoolFishAtPoint(habitat, fish, waterPoint))
+            if (!TryCreateSchoolFishAtPoint(habitat, fish, grid, waterPoint))
             {
                 lotteryRejected++;
                 continue;
             }
-            if (Previews.Count > before)
-                created++;
+            created++;
         }
         habitat.SchoolInitialized = created > 0;
-        habitat.NextRespawnTime = float.MaxValue;
-        _log.LogInfo(
-            $"POOL school initialized group={habitat.GroupId} cells={habitat.AreaIndices.Count} " +
-            $"capacity={habitat.SchoolCapacity} created={created} " +
-            $"rejected(water={waterRejected},spacing={spacingRejected},lottery={lotteryRejected})."
-        );
+        habitat.NextRespawnTime = created < habitat.SchoolCapacity ? Time.time + 5f : float.MaxValue;
+        if (_verboseTrace.Value)
+            _log.LogInfo(
+                $"POOL school initialized group={habitat.GroupId} cells={habitat.Centers.Count} " +
+                $"capacity={habitat.SchoolCapacity} created={created} " +
+                $"rejected(water={waterRejected},spacing={spacingRejected},lottery={lotteryRejected})."
+            );
     }
 
     private static bool TryCreateSchoolFish(Habitat habitat, FishManager fish)
     {
         if (fish == null)
             return false;
-        for (int attempt = 0; attempt < 30; attempt++)
+        for (int attempt = 0; attempt < 10; attempt++)
         {
-            if (!TryChooseWaterPoint(habitat, out _, out Vector3 waterPoint) ||
+            if (!TryChooseWaterPoint(habitat, out Vector2Int grid, out Vector3 waterPoint) ||
                 TooCloseToExisting(waterPoint, habitat))
                 continue;
-            if (TryCreateSchoolFishAtPoint(habitat, fish, waterPoint))
+            if (TryCreateSchoolFishAtPoint(habitat, fish, grid, waterPoint))
                 return true;
         }
         return false;
@@ -600,36 +626,20 @@ public sealed class Plugin : BasePlugin
     private static bool TryCreateSchoolFishAtPoint(
         Habitat habitat,
         FishManager fish,
+        Vector2Int grid,
         Vector3 waterPoint)
     {
         FishingMasterData master = RollPreview(fish, habitat.GroupId);
-        if (master == null || !IsActualFish(master.ItemId) ||
+        if (master == null || !RevealPolicy.IsFish(master.ItemId) ||
             string.IsNullOrEmpty(master.ShadowModelId))
             return false;
 
-        Vector2Int nearestGrid = default;
-        float nearest = float.MaxValue;
-        for (int index = 0; index < habitat.SpawnAreaIndices.Count; index++)
-        {
-            Vector2Int grid = habitat.Layer.FieldData.ToGridPosition(
-                habitat.SpawnAreaIndices[index]
-            );
-            Vector3 world = GridWorldPosition(habitat.Layer.FieldData, grid);
-            float dx = world.x - waterPoint.x;
-            float dz = world.z - waterPoint.z;
-            float squared = dx * dx + dz * dz;
-            if (squared < nearest)
-            {
-                nearest = squared;
-                nearestGrid = grid;
-            }
-        }
         Previews.Add(new Preview
         {
             Generation = _generation,
             Habitat = habitat,
             GroupId = habitat.GroupId,
-            Grid = nearestGrid,
+            Grid = grid,
             WaterPoint = waterPoint,
             Master = master,
             Phase = (float)(PlacementRandom.NextDouble() * Math.PI * 2.0),
@@ -657,34 +667,7 @@ public sealed class Plugin : BasePlugin
         return loaded;
     }
 
-    private static void LoadPoolVisuals(Habitat habitat, int loadedLimit)
-    {
-        int loaded = CountLoadedVisuals();
-        for (int index = 0; index < Previews.Count && loaded < loadedLimit; index++)
-        {
-            Preview preview = Previews[index];
-            if (preview.Habitat != habitat || preview.Object != null)
-                continue;
-            CreateProceduralPreview(preview);
-            loaded++;
-        }
-    }
-
-    private static int UnloadPoolVisuals(Habitat habitat)
-    {
-        int unloaded = 0;
-        for (int index = 0; index < Previews.Count; index++)
-        {
-            Preview preview = Previews[index];
-            if (preview.Habitat != habitat || preview.Object == null || preview.Pursuing)
-                continue;
-            ReleasePreviewVisual(preview);
-            unloaded++;
-        }
-        return unloaded;
-    }
-
-    private static void CollectHabitats(FieldManager field)
+    private static bool CollectHabitats(FieldManager field)
     {
         Habitats.Clear();
         uint fieldId = ActiveFieldId(field);
@@ -698,7 +681,7 @@ public sealed class Plugin : BasePlugin
         if (layers == null || layers.Count == 0)
             layers = field.ResidentData.GetAttributeParamList(fieldId);
         if (layers == null)
-            return;
+            return false;
         layerCount = layers.Count;
 
         for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
@@ -727,14 +710,14 @@ public sealed class Plugin : BasePlugin
             }
         }
 
-        if (_verboseTrace.Value || Habitats.Count == 0)
+        if (_verboseTrace.Value)
         {
             _log.LogInfo(
                 $"HABITATS field={fieldId} layers={layerCount} attributes={attributeCount} " +
                 $"fishing={fishingAttributeCount} usable={Habitats.Count}."
             );
         }
-
+        return attributeCount > 0 && fishingAttributeCount == 0;
     }
 
     private static void AddConnectedPools(FieldAttributeParam layer, uint groupId)
@@ -743,63 +726,42 @@ public sealed class Plugin : BasePlugin
         if (indices == null || indices.Count == 0)
             return;
 
-        Dictionary<Vector2Int, int> areaByGrid = new(indices.Count);
-        List<Vector2Int> orderedGrids = new(indices.Count);
-        for (int index = 0; index < indices.Count; index++)
+        // Store plain integer keys: no Unity equality or coordinate calls
+        // during periodic scans and neighborhood lookups.
+        var fieldData = layer.FieldData;
+        var remaining = new HashSet<(int X, int Y)>();
+        for (int i = 0, count = indices.Count; i < count; i++)
         {
-            int areaIndex = indices[index];
-            Vector2Int grid = layer.FieldData.ToGridPosition(areaIndex);
-            if (areaByGrid.ContainsKey(grid))
-                continue;
-            areaByGrid.Add(grid, areaIndex);
-            orderedGrids.Add(grid);
+            Vector2Int grid = fieldData.ToGridPosition(indices[i]);
+            remaining.Add((grid.x, grid.y));
         }
 
-        HashSet<Vector2Int> visited = new();
-        Queue<Vector2Int> frontier = new();
-        Vector2Int[] directions =
+        var queue = new Queue<(int X, int Y)>();
+        var cells = new List<(int X, int Y)>(remaining);
+        foreach (var start in cells)
         {
-            Vector2Int.left,
-            Vector2Int.right,
-            Vector2Int.up,
-            Vector2Int.down,
-        };
-        for (int startIndex = 0; startIndex < orderedGrids.Count; startIndex++)
-        {
-            Vector2Int start = orderedGrids[startIndex];
-            if (!visited.Add(start))
+            if (!remaining.Remove(start))
                 continue;
-
-            Habitat pool = new() { Layer = layer, GroupId = groupId };
-            frontier.Enqueue(start);
-            while (frontier.Count > 0)
+            var pool = new Habitat { GroupId = groupId };
+            queue.Enqueue(start);
+            while (queue.Count > 0)
             {
-                Vector2Int current = frontier.Dequeue();
-                pool.AreaIndices.Add(areaByGrid[current]);
-                for (int directionIndex = 0;
-                    directionIndex < directions.Length;
-                    directionIndex++)
+                var current = queue.Dequeue();
+                pool.Centers[current] = GridWorldPosition(fieldData, new Vector2Int(current.X, current.Y));
+                foreach (var step in Directions)
                 {
-                    Vector2Int neighbor = current + directions[directionIndex];
-                    if (areaByGrid.ContainsKey(neighbor) && visited.Add(neighbor))
-                        frontier.Enqueue(neighbor);
+                    var neighbor = (current.X + step.X, current.Y + step.Y);
+                    if (remaining.Remove(neighbor))
+                        queue.Enqueue(neighbor);
                 }
             }
-            if (pool.AreaIndices.Count > 0)
-                Habitats.Add(pool);
+            Habitats.Add(pool);
         }
     }
 
     private static bool TryChooseWaterPoint(Habitat habitat, out Vector2Int grid, out Vector3 waterPoint)
     {
-        grid = default;
-        waterPoint = default;
-        List<int> indices = habitat.SpawnAreaIndices;
-        if (indices.Count == 0)
-            return false;
-
-        int selectedAreaIndex = indices[PlacementRandom.Next(indices.Count)];
-        grid = habitat.Layer.FieldData.ToGridPosition(selectedAreaIndex);
+        grid = habitat.SpawnCells[PlacementRandom.Next(habitat.SpawnCells.Count)];
         return TryResolveWaterPoint(habitat, grid, out waterPoint);
     }
 
@@ -813,7 +775,13 @@ public sealed class Plugin : BasePlugin
         // reliable in this game build, but Il2CppInterop currently reads Item1
         // (the Vector3) as zero. Resolve the same layer-4 water surface directly
         // from the field grid instead.
-        Vector3 gridWorld = GridWorldPosition(habitat.Layer.FieldData, grid);
+        var key = (grid.x, grid.y);
+        if (habitat.Water.TryGetValue(key, out waterPoint))
+        {
+            _lastPositionSource = "cached";
+            return true;
+        }
+        Vector3 gridWorld = habitat.Centers[key];
         Vector3 rayOrigin = new(
             gridWorld.x,
             Math.Max(gridWorld.y, _populationOrigin.y) + 48f,
@@ -828,7 +796,7 @@ public sealed class Plugin : BasePlugin
             waterLayerMask,
             QueryTriggerInteraction.Collide))
         {
-            waterPoint = hit.m_Point;
+            waterPoint = habitat.Water[key] = hit.m_Point;
             _lastPositionSource = "layer4-raycast";
             return true;
         }
@@ -838,7 +806,7 @@ public sealed class Plugin : BasePlugin
         var result = FishManager.GetFishingPoint(grid, false);
         if (!result.Item2 || !UsableWaterPoint(result.Item1, gridWorld))
             return false;
-        waterPoint = result.Item1;
+        waterPoint = habitat.Water[key] = result.Item1;
         _lastPositionSource = "native-tuple";
         return true;
     }
@@ -921,6 +889,12 @@ public sealed class Plugin : BasePlugin
     {
         GameObject root = new($"RoamingFishPreview_{preview.Master.ItemId}");
         preview.Object = root;
+        preview.Root = root.transform;
+        preview.VisualId++;
+        preview.HasFlexHeading = false;
+        preview.LastMotionTime = preview.LastFlexTime = Time.time;
+        preview.NextMotionTime = preview.LastMotionTime + (float)PlacementRandom.NextDouble() / 30f;
+        preview.NextFlexTime = preview.LastFlexTime + (float)PlacementRandom.NextDouble() / 15f;
         root.transform.position = preview.WaterPoint + new Vector3(0f, _surfaceOffset.Value, 0f);
         root.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
 
@@ -936,7 +910,7 @@ public sealed class Plugin : BasePlugin
 
         Mesh mesh = CreateFishSilhouetteMesh(widthRatio, preview.Master.ShadowModelId);
         preview.OwnedMesh = mesh;
-        RegisterBendMesh(preview, mesh, false);
+        // The short-lived fallback stays rigid. Only animate the visible prefab.
         MeshFilter filter = root.AddComponent<MeshFilter>();
         MeshRenderer renderer = root.AddComponent<MeshRenderer>();
         filter.sharedMesh = mesh;
@@ -976,7 +950,7 @@ public sealed class Plugin : BasePlugin
         root.SetActive(true);
         RequestNativePreview(preview, renderer);
 
-        if (_verboseTrace.Value || _loggedReadyGeneration != _generation)
+        if (_verboseTrace.Value && _loggedReadyGeneration != _generation)
         {
             Vector3 viewport = camera != null
                 ? camera.WorldToViewportPoint(root.transform.position)
@@ -1005,14 +979,15 @@ public sealed class Plugin : BasePlugin
             return;
 
         int requestedGeneration = preview.Generation;
+        int requestedVisual = preview.VisualId;
         string modelId = preview.Master.ShadowModelId;
         try
         {
-            resources.InstantiatePrefab(modelId, preview.Object.transform, new Action<GameObject>(native =>
+            resources.InstantiatePrefab(modelId, preview.Root, new Action<GameObject>(native =>
             {
                 if (native == null)
                     return;
-                if (_generation != requestedGeneration ||
+                if (_generation != requestedGeneration || preview.VisualId != requestedVisual ||
                     preview.Generation != requestedGeneration || preview.Object == null)
                 {
                     ResourceManager.Instance?.ReleasePrefab(native);
@@ -1052,7 +1027,9 @@ public sealed class Plugin : BasePlugin
                 native.SetActive(true);
                 int bendableMeshes = 0;
                 int extractedMeshes = 0;
-                MeshFilter[] filters = native.GetComponentsInChildren<MeshFilter>(true);
+                MeshFilter[] filters = _bodyFlex.Value > 0.0001f
+                    ? (MeshFilter[])native.GetComponentsInChildren<MeshFilter>(true)
+                    : Array.Empty<MeshFilter>();
                 for (int index = 0; index < filters.Length; index++)
                 {
                     Mesh source = filters[index].sharedMesh;
@@ -1073,7 +1050,7 @@ public sealed class Plugin : BasePlugin
                         clone.MarkDynamic();
                         filters[index].sharedMesh = clone;
                         preview.OwnedNativeMeshes.Add(clone);
-                        if (RegisterBendMesh(preview, clone, true))
+                        if (RegisterBendMesh(preview, clone))
                             bendableMeshes++;
                     }
                     catch (Exception exception)
@@ -1090,6 +1067,8 @@ public sealed class Plugin : BasePlugin
                 for (int index = 0; index < renderers.Length; index++)
                 {
                     renderers[index].enabled = true;
+                    renderers[index].shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    renderers[index].receiveShadows = false;
                     highestPoint = Math.Max(highestPoint, renderers[index].bounds.max.y);
                     hasBounds = true;
                     Material[] materials = renderers[index].materials;
@@ -1117,7 +1096,7 @@ public sealed class Plugin : BasePlugin
                 if (fallbackRenderer != null)
                     fallbackRenderer.enabled = false;
 
-                if (_verboseTrace.Value || _loggedNativeGeneration != requestedGeneration)
+                if (_verboseTrace.Value && _loggedNativeGeneration != requestedGeneration)
                 {
                     _log.LogInfo(
                         $"NATIVE preview ready item={preview.Master.ItemId} model={modelId} " +
@@ -1213,10 +1192,11 @@ public sealed class Plugin : BasePlugin
                 Indices = indices,
             };
             ExtractedMeshes.Add(modelId, data);
-            _log.LogInfo(
-                $"MESH loaded writable {modelId}: {vertexCount} vertices, " +
-                $"{indexCount / 3} triangles."
-            );
+            if (_verboseTrace.Value)
+                _log.LogInfo(
+                    $"MESH loaded writable {modelId}: {vertexCount} vertices, " +
+                    $"{indexCount / 3} triangles."
+                );
             return true;
         }
         catch (Exception exception)
@@ -1228,7 +1208,7 @@ public sealed class Plugin : BasePlugin
         }
     }
 
-    private static bool RegisterBendMesh(Preview preview, Mesh mesh, bool longAxisIsY)
+    private static bool RegisterBendMesh(Preview preview, Mesh mesh)
     {
         if (mesh == null || !mesh.isReadable)
             return false;
@@ -1250,26 +1230,31 @@ public sealed class Plugin : BasePlugin
         float maximum = float.MinValue;
         for (int index = 0; index < vertices.Length; index++)
         {
-            float axis = longAxisIsY ? vertices[index].y : vertices[index].z;
+            float axis = vertices[index].y;
             minimum = Math.Min(minimum, axis);
             maximum = Math.Max(maximum, axis);
         }
         float length = maximum - minimum;
         if (length < 0.001f)
             return false;
+        var waves = new SwimWave[vertices.Length];
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            float axis = vertices[i].y;
+            waves[i] = new SwimWave(1f - Math.Clamp((axis - minimum) / length, 0f, 1f));
+        }
         preview.BendMeshes.Add(new BendMesh
         {
             Mesh = mesh,
             RestVertices = vertices,
-            WorkingVertices = new Vector3[vertices.Length],
+            WorkingVertices = new Il2CppStructArray<Vector3>(vertices.Length),
             RestNormals = normals != null && normals.Length == vertices.Length
                 ? normals
                 : null,
             WorkingNormals = normals != null && normals.Length == vertices.Length
-                ? new Vector3[normals.Length]
+                ? new Il2CppStructArray<Vector3>(normals.Length)
                 : null,
-            LongAxisIsY = longAxisIsY,
-            MinimumAxis = minimum,
+            Waves = waves,
             AxisLength = length,
         });
         return true;
@@ -1423,52 +1408,28 @@ public sealed class Plugin : BasePlugin
 
     private static void UpdatePreviewMotion()
     {
+        float now = Time.time;
+        if (Time.deltaTime <= 0f)
+            return;
         float radius = Mathf.Clamp(_roamRadius.Value, 0f, 0.42f);
         float speed = Mathf.Clamp(_roamSpeed.Value, 0f, 1.5f);
         for (int index = Previews.Count - 1; index >= 0; index--)
         {
             Preview preview = Previews[index];
-            if (preview.Object == null)
+            if (preview.Root is null || preview.Root == null)
                 continue;
 
-            UpdateBodyFlex(preview);
-
-            if (preview.SwimmingAway)
-            {
-                float escapeSpeed = Mathf.Clamp(_escapeSpeed.Value, 0.5f, 4f);
-                preview.Velocity = Vector3.MoveTowards(
-                    preview.Velocity,
-                    preview.EscapeDirection * escapeSpeed,
-                    escapeSpeed * 2.2f * Time.deltaTime
-                );
-                preview.Object.transform.position += preview.Velocity * Time.deltaTime;
-                preview.Heading = Mathf.Atan2(
-                    preview.EscapeDirection.x,
-                    preview.EscapeDirection.z
-                ) * 57.29578f;
-                preview.Object.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
-                if (Time.time >= preview.EscapeEndTime)
-                {
-                    Habitat escapedHabitat = preview.Habitat;
-                    Previews.RemoveAt(index);
-                    ReleasePreviewVisual(preview);
-                    SchedulePoolRecovery(escapedHabitat);
-                    _log.LogInfo(
-                        $"TARGET escaped item={preview.Master.ItemId}; it will recover with the pool timer."
-                    );
-                }
+            if (preview.Pursuing && !preview.Object.activeSelf)
                 continue;
-            }
+            if (now >= preview.NextFlexTime && preview.BendMeshes.Count != 0)
+                UpdateBodyFlex(preview, now);
 
             if (preview.Pursuing)
             {
-                if (preview.ReachedBobber)
-                {
-                    UpdateNibbleSequence(preview);
+                if (preview.Bites != null)
                     continue;
-                }
 
-                Vector3 current = preview.Object.transform.position;
+                Vector3 current = preview.Root.position;
                 Vector3 target = preview.PursuitTarget +
                     new Vector3(0f, _surfaceOffset.Value, 0f);
                 Vector3 delta = target - current;
@@ -1488,35 +1449,17 @@ public sealed class Plugin : BasePlugin
                     desiredHeading,
                     Mathf.Clamp(_swimTurnRate.Value, 30f, 240f) * Time.deltaTime
                 );
-                preview.Object.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
+                preview.Root.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
                 float headingError = Math.Abs(Mathf.DeltaAngle(preview.Heading, desiredHeading));
                 if (distance <= approachDistance + 0.015f && headingError <= 3f)
                 {
-                    if (!preview.ReachedBobber)
-                    {
-                        preview.ReachedBobber = true;
-                        int minimum = Math.Max(0, Math.Min(4, _minimumFakeNibbles.Value));
-                        int maximum = Math.Max(
-                            minimum,
-                            Math.Min(5, _maximumFakeNibbles.Value)
-                        );
-                        preview.FakeNibbleCount = PlacementRandom.Next(minimum, maximum + 1);
-                        preview.BiteSequenceStart = Time.time;
-                        preview.NibbleRetreatPoint = current;
-                        preview.BiteDirection = distance > 0.001f
-                            ? delta / distance
-                            : new Vector3(
-                                Mathf.Sin(preview.Heading * Mathf.Deg2Rad),
-                                0f,
-                                Mathf.Cos(preview.Heading * Mathf.Deg2Rad)
-                            );
-                        preview.FinalBiteReady = false;
-                        preview.Velocity = Vector3.zero;
-                        _log.LogInfo(
-                            $"TARGET reached bobber item={preview.Master.ItemId}; " +
-                            $"beginning {preview.FakeNibbleCount} test nibble(s) before final bite."
-                        );
-                    }
+                    preview.Velocity = Vector3.zero;
+                    preview.NibbleRetreatPoint = current;
+                    preview.Heading = desiredHeading;
+                    preview.Root.rotation = Quaternion.Euler(0f, desiredHeading, 0f);
+                    preview.Bites = new BiteSequence(PlacementRandom, _minimumBites.Value, _maximumBites.Value);
+                    if (_verboseTrace.Value)
+                        _log.LogInfo($"TARGET aligned item={preview.Master.ItemId} splashes={preview.Bites.Total}");
                     continue;
                 }
 
@@ -1543,29 +1486,44 @@ public sealed class Plugin : BasePlugin
                 nextSpeed = Math.Min(nextSpeed, remaining / Math.Max(Time.deltaTime, 0.001f));
                 preview.Velocity = forward * nextSpeed;
                 Vector3 movement = preview.Velocity * Time.deltaTime;
-                preview.Object.transform.position = current + movement;
+                preview.Root.position = current + movement;
                 continue;
             }
 
             if (preview.Scattering)
             {
+                preview.LastMotionTime = now;
                 UpdateScatterSwim(preview);
                 continue;
             }
 
-            UpdateRoamingSwim(preview, radius, speed);
+            // Idle movement need not cross the Unity boundary on every
+            // rendered frame. Pursuit, nibbles, scattering and escapes bypass this.
+            if (now < preview.NextMotionTime)
+                continue;
+            float period = HorizontalSquared(preview.WaterPoint, _populationOrigin) > 100f
+                ? 1f / 12f : 1f / 30f;
+            preview.NextMotionTime = Math.Max(now, preview.NextMotionTime + period);
+            float elapsed = Math.Clamp(now - preview.LastMotionTime, 0f, 0.12f);
+            preview.LastMotionTime = now;
+            UpdateRoamingSwim(preview, radius, speed, elapsed);
         }
     }
 
-    private static void UpdateBodyFlex(Preview preview)
+    private static void UpdateBodyFlex(Preview preview, float now)
     {
-        if (preview.BendMeshes.Count == 0 || (Time.frameCount & 1) != 0)
-            return;
-        float flex = Mathf.Clamp(_bodyFlex.Value, 0f, 0.12f);
+        // Target motion and hook timing still run every frame. Stagger just
+        // the mesh work, independently of display refresh and time scale.
+        float rate = preview.Pursuing || preview.SwimmingAway ? 24f :
+            HorizontalSquared(preview.WaterPoint, _populationOrigin) > 100f ? 6f : 15f;
+        float period = 1f / rate;
+        preview.NextFlexTime = Math.Max(now, preview.NextFlexTime + period);
+        float flex = Math.Clamp(_bodyFlex.Value, 0f, 0.12f);
         if (flex <= 0.0001f)
             return;
-
-        float stepSeconds = Math.Max(0.001f, Time.deltaTime * 2f);
+        _flexCount++;
+        float stepSeconds = Math.Clamp(now - preview.LastFlexTime, 0.001f, 0.25f);
+        preview.LastFlexTime = now;
         float movement = preview.Velocity.magnitude;
         float referenceSpeed = Math.Max(0.20f, _roamSpeed.Value);
         float speedActivity = Mathf.Clamp01(movement / referenceSpeed);
@@ -1589,80 +1547,40 @@ public sealed class Plugin : BasePlugin
         float turnBlend = 1f - Mathf.Exp(-stepSeconds * 5.5f);
         preview.TurnBend = Mathf.Lerp(preview.TurnBend, normalizedTurn, turnBlend);
 
-        // The native prefab origin sits at the head. Keep that anchor steady;
-        // the curved centerline below supplies the motion instead of rotating
-        // the entire fish like a rigid pendulum.
-        if (preview.NativeObject != null)
-            preview.NativeObject.transform.localRotation =
-                Quaternion.Euler(90f, 0f, 0f);
-
-        for (int meshIndex = 0; meshIndex < preview.BendMeshes.Count; meshIndex++)
+        var phase = SwimWave.Phase(preview.Phase);
+        float scale = flex * activity;
+        foreach (BendMesh bend in preview.BendMeshes)
         {
-            BendMesh bend = preview.BendMeshes[meshIndex];
-            float amplitude = bend.AxisLength * flex * activity;
+            float amplitude = bend.AxisLength * scale;
+            // Reuse the actual IL2CPP buffers. Converting managed arrays on
+            // each assignment allocates and copies a new native array.
+            Span<Vector3> vertices = bend.WorkingVertices.AsSpan();
+            Span<Vector3> normals = bend.WorkingNormals == null
+                ? Span<Vector3>.Empty : bend.WorkingNormals.AsSpan();
             for (int vertexIndex = 0; vertexIndex < bend.RestVertices.Length; vertexIndex++)
             {
                 Vector3 vertex = bend.RestVertices[vertexIndex];
-                float axis = bend.LongAxisIsY ? vertex.y : vertex.z;
-                float normalized = Mathf.Clamp01(
-                    (axis - bend.MinimumAxis) / bend.AxisLength
-                );
-                // All five native meshes point toward their maximum long-axis
-                // coordinate. q therefore runs from a fixed head (0) to tail
-                // (1), allowing the body wave to grow naturally toward the fin.
-                float q = 1f - normalized;
-                float envelope = Mathf.Pow(q, 1.55f);
-                float waveAngle = preview.Phase + q * 2.65f;
-                float secondaryEnvelope = Mathf.Pow(q, 2.60f);
-                float secondaryAngle = preview.Phase * 1.72f + q * 4.35f + 0.7f;
-                float turnEnvelope = Mathf.Pow(q, 1.35f);
-                float centerline = amplitude * (
-                    envelope * Mathf.Sin(waveAngle) +
-                    0.13f * secondaryEnvelope * Mathf.Sin(secondaryAngle) +
-                    0.55f * preview.TurnBend * turnEnvelope
-                );
-
-                // Rotate each cross-section around the curved spine instead of
-                // merely sliding vertices sideways. This preserves the outline
-                // through turns and stops the body looking rubber-sheared.
-                float derivativeQ = amplitude * (
-                    1.55f * Mathf.Pow(q, 0.55f) * Mathf.Sin(waveAngle) +
-                    2.65f * envelope * Mathf.Cos(waveAngle) +
-                    0.13f * (
-                        2.60f * Mathf.Pow(q, 1.60f) * Mathf.Sin(secondaryAngle) +
-                        4.35f * secondaryEnvelope * Mathf.Cos(secondaryAngle)
-                    ) +
-                    0.7425f * preview.TurnBend * Mathf.Pow(q, 0.35f)
-                );
-                float tangent = -derivativeQ / bend.AxisLength;
-                float angle = Mathf.Atan(tangent);
-                float sine = Mathf.Sin(angle);
-                float cosine = Mathf.Cos(angle);
+                float axis = vertex.y;
+                bend.Waves[vertexIndex].Evaluate(phase, preview.TurnBend, amplitude, scale,
+                    out float centerline, out float sine, out float cosine);
                 float lateral = vertex.x;
                 vertex.x = centerline + lateral * cosine;
-                if (bend.LongAxisIsY)
-                    vertex.y = axis - lateral * sine;
-                else
-                    vertex.z = axis - lateral * sine;
-                bend.WorkingVertices[vertexIndex] = vertex;
+                vertex.y = axis - lateral * sine;
+                vertices[vertexIndex] = vertex;
 
                 if (bend.RestNormals != null)
                 {
                     Vector3 normal = bend.RestNormals[vertexIndex];
                     float normalX = normal.x;
-                    normal.x = normalX * cosine +
-                        (bend.LongAxisIsY ? normal.y : normal.z) * sine;
-                    if (bend.LongAxisIsY)
-                        normal.y = -normalX * sine + normal.y * cosine;
-                    else
-                        normal.z = -normalX * sine + normal.z * cosine;
-                    bend.WorkingNormals[vertexIndex] = normal;
+                    normal.x = normalX * cosine + normal.y * sine;
+                    normal.y = -normalX * sine + normal.y * cosine;
+                    normals[vertexIndex] = normal;
                 }
             }
             bend.Mesh.vertices = bend.WorkingVertices;
             if (bend.WorkingNormals != null)
                 bend.Mesh.normals = bend.WorkingNormals;
-            bend.Mesh.RecalculateBounds();
+            // The vertices setter already updates the mesh bounds.
         }
     }
 
@@ -1671,11 +1589,12 @@ public sealed class Plugin : BasePlugin
         if (Time.time >= preview.ScatterEndTime)
         {
             preview.Scattering = false;
+            preview.SwimmingAway = false;
             preview.NextSwimDecision = 0f;
             return;
         }
 
-        Vector3 current = preview.Object.transform.position;
+        Vector3 current = preview.Root.position;
         Vector3 toTarget = preview.SwimTarget - current;
         toTarget.y = 0f;
         if (preview.NextSwimDecision <= 0f ||
@@ -1686,7 +1605,9 @@ public sealed class Plugin : BasePlugin
             toTarget.y = 0f;
         }
 
-        float speed = Mathf.Clamp(_scatterSpeed.Value, 0.65f, 3.0f);
+        float speed = preview.SwimmingAway
+            ? Mathf.Clamp(_escapeSpeed.Value, 0.5f, 4f)
+            : Mathf.Clamp(_scatterSpeed.Value, 0.65f, 3.0f);
         Vector3 desired = toTarget.sqrMagnitude > 0.0001f
             ? toTarget.normalized * speed
             : Vector3.zero;
@@ -1701,34 +1622,25 @@ public sealed class Plugin : BasePlugin
             preview.SwimTarget.y + _surfaceOffset.Value,
             Math.Min(1f, Time.deltaTime * 7f)
         );
-        preview.Object.transform.position = current;
+        preview.Root.position = current;
         if (preview.Velocity.sqrMagnitude > 0.0025f)
         {
             preview.Heading = Mathf.Atan2(preview.Velocity.x, preview.Velocity.z) * 57.29578f;
-            preview.Object.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
+            preview.Root.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
         }
     }
 
     private static void ChooseScatterTarget(Preview preview)
     {
         Vector2Int selectedGrid = preview.Grid;
+        var centers = preview.Habitat.Centers;
         float bestThreatDistance = HorizontalSquared(
-            GridWorldPosition(preview.Habitat.Layer.FieldData, selectedGrid),
-            preview.ScatterThreat
-        );
-        Vector2Int[] directions =
+            centers[(selectedGrid.x, selectedGrid.y)], preview.ScatterThreat);
+        foreach (var step in Directions)
         {
-            Vector2Int.left,
-            Vector2Int.right,
-            Vector2Int.up,
-            Vector2Int.down,
-        };
-        for (int directionIndex = 0; directionIndex < directions.Length; directionIndex++)
-        {
-            Vector2Int candidate = preview.Grid + directions[directionIndex];
-            if (!HabitatContainsGrid(preview.Habitat, candidate))
+            Vector2Int candidate = new(preview.Grid.x + step.X, preview.Grid.y + step.Y);
+            if (!centers.TryGetValue((candidate.x, candidate.y), out Vector3 candidateWorld))
                 continue;
-            Vector3 candidateWorld = GridWorldPosition(preview.Habitat.Layer.FieldData, candidate);
             float threatDistance = HorizontalSquared(candidateWorld, preview.ScatterThreat);
             threatDistance += (float)PlacementRandom.NextDouble() * 0.18f;
             if (threatDistance > bestThreatDistance)
@@ -1738,9 +1650,12 @@ public sealed class Plugin : BasePlugin
             }
         }
 
-        Vector3 center = GridWorldPosition(preview.Habitat.Layer.FieldData, selectedGrid);
         if (!TryResolveWaterPoint(preview.Habitat, selectedGrid, out Vector3 waterPoint))
+        {
+            selectedGrid = preview.Grid;
             waterPoint = preview.WaterPoint;
+        }
+        Vector3 center = preview.Habitat.Centers[(selectedGrid.x, selectedGrid.y)];
         Vector3 away = center - preview.ScatterThreat;
         away.y = 0f;
         if (away.sqrMagnitude < 0.01f)
@@ -1761,14 +1676,6 @@ public sealed class Plugin : BasePlugin
             0.30f * (float)PlacementRandom.NextDouble();
     }
 
-    private static bool HabitatContainsGrid(Habitat habitat, Vector2Int grid)
-    {
-        for (int index = 0; index < habitat.AreaIndices.Count; index++)
-            if (habitat.Layer.FieldData.ToGridPosition(habitat.AreaIndices[index]) == grid)
-                return true;
-        return false;
-    }
-
     private static float HorizontalSquared(Vector3 left, Vector3 right)
     {
         float x = left.x - right.x;
@@ -1776,9 +1683,9 @@ public sealed class Plugin : BasePlugin
         return x * x + z * z;
     }
 
-    private static void UpdateRoamingSwim(Preview preview, float localRadius, float maximumSpeed)
+    private static void UpdateRoamingSwim(Preview preview, float localRadius, float maximumSpeed, float elapsed)
     {
-        Vector3 current = preview.Object.transform.position;
+        Vector3 current = preview.Root.position;
         if (preview.NextSwimDecision <= 0f)
         {
             preview.SwimTarget = current;
@@ -1797,7 +1704,7 @@ public sealed class Plugin : BasePlugin
 
         float acceleration = Mathf.Clamp(_swimAcceleration.Value, 0.15f, 2.5f);
         float turnRadians = Mathf.Clamp(_swimTurnRate.Value, 30f, 240f) *
-            Mathf.Deg2Rad * Time.deltaTime;
+            Mathf.Deg2Rad * elapsed;
         float desiredSpeed = Mathf.Clamp(maximumSpeed, 0.05f, 1.5f) *
             Mathf.Clamp(preview.CruiseFactor, 0.20f, 1.15f);
         Vector3 desiredVelocity = toTarget.sqrMagnitude > 0.0001f
@@ -1817,7 +1724,7 @@ public sealed class Plugin : BasePlugin
             float nextSpeed = Mathf.MoveTowards(
                 preview.Velocity.magnitude,
                 desiredSpeed,
-                acceleration * Time.deltaTime
+                acceleration * elapsed
             );
             preview.Velocity = turned * nextSpeed;
         }
@@ -1825,20 +1732,20 @@ public sealed class Plugin : BasePlugin
             preview.Velocity = Vector3.MoveTowards(
                 preview.Velocity,
                 Vector3.zero,
-                acceleration * 0.45f * Time.deltaTime
+                acceleration * 0.45f * elapsed
             );
 
-        current += preview.Velocity * Time.deltaTime;
+        current += preview.Velocity * elapsed;
         current.y = Mathf.Lerp(
             current.y,
             preview.SwimTarget.y + _surfaceOffset.Value,
-            Math.Min(1f, Time.deltaTime * 4f)
+            Math.Min(1f, elapsed * 4f)
         );
-        preview.Object.transform.position = current;
+        preview.Root.position = current;
         if (preview.Velocity.sqrMagnitude > 0.0025f)
         {
             preview.Heading = Mathf.Atan2(preview.Velocity.x, preview.Velocity.z) * 57.29578f;
-            preview.Object.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
+            preview.Root.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
         }
     }
 
@@ -1849,36 +1756,22 @@ public sealed class Plugin : BasePlugin
         Vector2Int selectedGrid = preview.Grid;
         if (PlacementRandom.NextDouble() < 0.42 && preview.Habitat != null)
         {
-            List<Vector2Int> neighbors = new();
-            Vector2Int[] directions =
+            // Reservoir sampling chooses uniformly among valid neighbors.
+            int count = 0;
+            foreach (var step in Directions)
             {
-                Vector2Int.left,
-                Vector2Int.right,
-                Vector2Int.up,
-                Vector2Int.down,
-            };
-            for (int directionIndex = 0; directionIndex < directions.Length; directionIndex++)
-            {
-                Vector2Int candidate = preview.Grid + directions[directionIndex];
-                for (int areaIndex = 0;
-                    areaIndex < preview.Habitat.AreaIndices.Count;
-                    areaIndex++)
-                {
-                    if (preview.Habitat.Layer.FieldData.ToGridPosition(
-                            preview.Habitat.AreaIndices[areaIndex]) == candidate)
-                    {
-                        neighbors.Add(candidate);
-                        break;
-                    }
-                }
+                var key = (preview.Grid.x + step.X, preview.Grid.y + step.Y);
+                if (preview.Habitat.Centers.ContainsKey(key) && PlacementRandom.Next(++count) == 0)
+                    selectedGrid = new Vector2Int(key.Item1, key.Item2);
             }
-            if (neighbors.Count > 0)
-                selectedGrid = neighbors[PlacementRandom.Next(neighbors.Count)];
         }
 
-        Vector3 center = GridWorldPosition(preview.Habitat.Layer.FieldData, selectedGrid);
         if (!TryResolveWaterPoint(preview.Habitat, selectedGrid, out Vector3 waterPoint))
+        {
+            selectedGrid = preview.Grid;
             waterPoint = preview.WaterPoint;
+        }
+        Vector3 center = preview.Habitat.Centers[(selectedGrid.x, selectedGrid.y)];
         float angle = (float)(PlacementRandom.NextDouble() * Math.PI * 2.0);
         float distance = localRadius * (0.25f + 0.70f * (float)PlacementRandom.NextDouble());
         preview.Grid = selectedGrid;
@@ -1893,56 +1786,19 @@ public sealed class Plugin : BasePlugin
             1.2f + 2.8f * (float)PlacementRandom.NextDouble();
     }
 
-    private static void UpdateNibbleSequence(Preview preview)
+    private static void MoveToBite(Preview fish, float contact, bool firstStrike = false)
     {
-        if (preview.Object == null)
+        if (fish.Root == null)
             return;
-
-        Vector3 bitePoint = preview.PursuitTarget +
-            new Vector3(0f, _surfaceOffset.Value, 0f);
-        // Begin from the actual aligned approach position, including a cast
-        // which landed beside the fish; never teleport it backward to stage a nibble.
-        Vector3 retreatPoint = preview.NibbleRetreatPoint;
-        // Keep the head aimed down the same axis for every nibble and retreat.
-        preview.Heading = Mathf.Atan2(preview.BiteDirection.x, preview.BiteDirection.z) * Mathf.Rad2Deg;
-        preview.Object.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
-        float cycleSeconds = Mathf.Clamp(_nibbleCycleSeconds.Value, 0.45f, 1.5f);
-        float elapsed = Math.Max(0f, Time.time - preview.BiteSequenceStart);
-        float fakeDuration = preview.FakeNibbleCount * cycleSeconds;
-
-        if (elapsed < fakeDuration)
+        Vector3 point = fish.PursuitTarget + new Vector3(0f, _surfaceOffset.Value, 0f);
+        if (firstStrike)
         {
-            float phase = (elapsed % cycleSeconds) / cycleSeconds;
-            if (phase < 0.28f)
-                preview.Object.transform.position = Vector3.Lerp(
-                    retreatPoint,
-                    bitePoint,
-                    Mathf.SmoothStep(0f, 1f, phase / 0.28f)
-                );
-            else if (phase < 0.58f)
-                preview.Object.transform.position = Vector3.Lerp(
-                    bitePoint,
-                    retreatPoint,
-                    Mathf.SmoothStep(0f, 1f, (phase - 0.28f) / 0.30f)
-                );
-            else
-                preview.Object.transform.position = retreatPoint;
-            return;
+            // Even a cast landing directly on a fish gets a visible back-off.
+            float angle = fish.Heading * Mathf.Deg2Rad;
+            fish.NibbleRetreatPoint = point - new Vector3(Mathf.Sin(angle), 0f, Mathf.Cos(angle))
+                * Mathf.Clamp(_nibbleRetreatDistance.Value, 0.10f, 0.55f);
         }
-
-        float finalPhase = (elapsed - fakeDuration) / 0.34f;
-        preview.Object.transform.position = Vector3.Lerp(
-            retreatPoint,
-            bitePoint,
-            Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(finalPhase))
-        );
-        if (finalPhase >= 1f && !preview.FinalBiteReady)
-        {
-            preview.FinalBiteReady = true;
-            _log.LogInfo(
-                $"TARGET final bite item={preview.Master.ItemId}; releasing native A-button bite."
-            );
-        }
+        fish.Root.position = Vector3.Lerp(fish.NibbleRetreatPoint, point, contact);
     }
 
     private static void SelectReservation(uint groupId, Vector3 bobber)
@@ -1951,7 +1807,6 @@ public sealed class Plugin : BasePlugin
         _reservedMaster = null;
         _reservationInjected = false;
         _catchConfirmed = false;
-        _strictHoldLogged = false;
         float limit = Mathf.Clamp(_selectionRadius.Value, 0.5f, 4.5f);
         float bestSquared = limit * limit;
         for (int index = 0; index < Previews.Count; index++)
@@ -1961,7 +1816,7 @@ public sealed class Plugin : BasePlugin
                 preview.Scattering ||
                 preview.Object == null || !preview.Object.activeInHierarchy)
                 continue;
-            Vector3 position = preview.Object.transform.position;
+            Vector3 position = preview.Root.position;
             float dx = position.x - bobber.x;
             float dz = position.z - bobber.z;
             float squared = dx * dx + dz * dz;
@@ -1978,12 +1833,13 @@ public sealed class Plugin : BasePlugin
             _reservedPreview.Pursuing = true;
             _reservedPreview.PursuitTarget = bobber;
             ScatterNearbyFish(_reservedPreview, bobber);
-            _log.LogInfo(
-                $"TARGET acquired group={groupId} item={_reservedMaster.ItemId} " +
-                $"distance={Mathf.Sqrt(bestSquared):0.00}; nearest eligible fish is pursuing."
-            );
+            if (_verboseTrace.Value)
+                _log.LogInfo(
+                    $"TARGET acquired group={groupId} item={_reservedMaster.ItemId} " +
+                    $"distance={Mathf.Sqrt(bestSquared):0.00}; nearest eligible fish is pursuing."
+                );
         }
-        else
+        else if (_verboseTrace.Value)
             _log.LogInfo(
                 _strictFiniteMode.Value
                     ? $"TARGET none within {limit:0.00}m for group={groupId}; " +
@@ -2002,7 +1858,7 @@ public sealed class Plugin : BasePlugin
         float radiusSquared = radius * radius;
         int scattered = 0;
         Vector3 focalPosition = focal.Object != null
-            ? focal.Object.transform.position
+            ? focal.Root.position
             : focal.WaterPoint;
         for (int index = 0; index < Previews.Count; index++)
         {
@@ -2010,7 +1866,7 @@ public sealed class Plugin : BasePlugin
             if (preview == focal || preview.Habitat != focal.Habitat ||
                 preview.Object == null || preview.Pursuing || preview.SwimmingAway)
                 continue;
-            if (HorizontalSquared(preview.Object.transform.position, focalPosition) > radiusSquared)
+            if (HorizontalSquared(preview.Root.position, focalPosition) > radiusSquared)
                 continue;
             preview.Scattering = true;
             preview.ScatterThreat = threat;
@@ -2021,7 +1877,7 @@ public sealed class Plugin : BasePlugin
             ChooseScatterTarget(preview);
             scattered++;
         }
-        if (scattered > 0)
+        if (scattered > 0 && _verboseTrace.Value)
             _log.LogInfo(
                 $"SCHOOL startled {scattered} nearby fish; they remain in the finite pool."
             );
@@ -2030,6 +1886,8 @@ public sealed class Plugin : BasePlugin
     private static void UpdateRunningDisturbance()
     {
         if (!_runScatterEnabled.Value || !_populationInitialized || Previews.Count == 0)
+            return;
+        if (_hasPlayerMotionSample && Time.time - _lastPlayerMotionTime < 0.10f)
             return;
         if (!TryGetPlayerPosition(out Vector3 playerPosition))
         {
@@ -2080,7 +1938,7 @@ public sealed class Plugin : BasePlugin
         {
             Preview preview = Previews[index];
             if (preview.Object == null || preview.Pursuing || preview.SwimmingAway ||
-                HorizontalSquared(preview.Object.transform.position, playerPosition) > radiusSquared)
+                HorizontalSquared(preview.Root.position, playerPosition) > radiusSquared)
                 continue;
             preview.Scattering = true;
             preview.ScatterThreat = playerPosition;
@@ -2095,9 +1953,10 @@ public sealed class Plugin : BasePlugin
         if (scattered <= 0)
             return;
         _nextRunScatterTime = now + Mathf.Clamp(_runScatterCooldown.Value, 0.3f, 3f);
-        _log.LogInfo(
-            $"SCHOOL running footsteps startled {scattered} fish within {radius:0.0}m."
-        );
+        if (_verboseTrace.Value)
+            _log.LogInfo(
+                $"SCHOOL running footsteps startled {scattered} fish within {radius:0.0}m."
+            );
     }
 
     private static void ScatterFromWaterLanding(Vector3 waterPosition)
@@ -2115,7 +1974,7 @@ public sealed class Plugin : BasePlugin
             if (preview.Object == null || !preview.Object.activeInHierarchy ||
                 preview.Pursuing || preview.SwimmingAway ||
                 Math.Abs(preview.WaterPoint.y - waterPosition.y) > 1f ||
-                HorizontalSquared(preview.Object.transform.position, waterPosition) > radius * radius)
+                HorizontalSquared(preview.Root.position, waterPosition) > radius * radius)
                 continue;
 
             preview.Scattering = true;
@@ -2127,7 +1986,7 @@ public sealed class Plugin : BasePlugin
             ChooseScatterTarget(preview);
             scattered++;
         }
-        if (scattered > 0)
+        if (scattered > 0 && _verboseTrace.Value)
             _log.LogInfo(
                 $"SCHOOL water landing startled {scattered} fish within {radius:0.0}m."
             );
@@ -2152,6 +2011,8 @@ public sealed class Plugin : BasePlugin
 
     private static void ReleasePreviewVisual(Preview preview)
     {
+        preview.VisualId++;
+        preview.Root = null;
         if (preview.NativeObject != null)
         {
             try
@@ -2196,6 +2057,12 @@ public sealed class Plugin : BasePlugin
     private static void ClearPopulation()
     {
         _generation++;
+        _fieldId = 0;
+        _conditionSignature = string.Empty;
+        _dryField = _dryCandidate = false;
+        _fishingActive = false;
+        Nearby.Clear();
+        PendingVisuals.Clear();
         for (int index = 0; index < Previews.Count; index++)
             ReleasePreviewVisual(Previews[index]);
         Previews.Clear();
@@ -2204,7 +2071,6 @@ public sealed class Plugin : BasePlugin
         _reservedMaster = null;
         _reservationInjected = false;
         _catchConfirmed = false;
-        _strictHoldLogged = false;
         _populationInitialized = false;
         _hasPlayerMotionSample = false;
         _nextRunScatterTime = 0f;
@@ -2234,46 +2100,42 @@ public sealed class Plugin : BasePlugin
     {
         if (habitat == null)
             return;
-        float recoveryTime = Time.time + Mathf.Clamp(_respawnSeconds.Value, 15f, 600f);
-        if (habitat.NextRespawnTime == float.MaxValue ||
-            habitat.NextRespawnTime < Time.time)
-            habitat.NextRespawnTime = recoveryTime;
+        habitat.NextRespawnTime = SchoolPolicy.Schedule(habitat.NextRespawnTime, Time.time, _respawnSeconds.Value);
     }
 
     private static void StartEscape(Preview preview)
     {
-        if (preview == null || preview.Object == null)
-        {
-            if (preview != null)
-            {
-                Previews.Remove(preview);
-                ReleasePreviewVisual(preview);
-                SchedulePoolRecovery(preview.Habitat);
-            }
+        preview.Pursuing = false;
+        preview.Bites = null;
+        if (preview.Object == null || preview.Root == null)
             return;
-        }
 
         preview.Object.SetActive(true);
-        Vector3 away = preview.Object.transform.position - preview.PursuitTarget;
-        away.y = 0f;
-        if (away.sqrMagnitude < 0.01f)
-            away = preview.WaterPoint - preview.PursuitTarget;
-        away.y = 0f;
-        if (away.sqrMagnitude < 0.01f)
-            away = new Vector3(
-                -Mathf.Sin(preview.Heading * Mathf.Deg2Rad),
-                0f,
-                -Mathf.Cos(preview.Heading * Mathf.Deg2Rad)
-            );
-        preview.EscapeDirection = away.normalized;
-        preview.EscapeEndTime = Time.time + Mathf.Clamp(_escapeSeconds.Value, 0.6f, 3.0f);
-        preview.SwimmingAway = true;
-        preview.Pursuing = false;
-        preview.ReachedBobber = false;
-        preview.FinalBiteReady = false;
-        _log.LogInfo(
-            $"TARGET missed item={preview.Master.ItemId}; visible escape started."
-        );
+        // Pursuit may have crossed several cells. Resume the same school's
+        // normal connected-water navigation from the fish's current position.
+        Vector3 current = preview.Root.position;
+        Vector2Int grid = preview.Grid;
+        float best = float.MaxValue;
+        foreach (var cell in preview.Habitat.Centers)
+        {
+            float distance = HorizontalSquared(cell.Value, current);
+            if (distance >= best)
+                continue;
+            grid = new Vector2Int(cell.Key.X, cell.Key.Y);
+            best = distance;
+        }
+        if (TryResolveWaterPoint(preview.Habitat, grid, out Vector3 water))
+        {
+            preview.Grid = grid;
+            preview.WaterPoint = water;
+        }
+        preview.Velocity = Vector3.zero;
+        preview.SwimmingAway = preview.Scattering = true;
+        preview.ScatterThreat = preview.PursuitTarget;
+        preview.ScatterEndTime = Time.time + Mathf.Clamp(_escapeSeconds.Value, 0.6f, 3.0f);
+        ChooseScatterTarget(preview);
+        if (_verboseTrace.Value)
+            _log.LogInfo($"TARGET missed item={preview.Master.ItemId}, returning to school.");
     }
 
     private static void CompleteFishing()
@@ -2292,7 +2154,7 @@ public sealed class Plugin : BasePlugin
             catch
             {
             }
-            if (_catchConfirmed || nativeWin)
+            if (_catchConfirmed || (nativeWin && _reservedPreview.Bites?.Hooked == true))
             {
                 Habitat consumedHabitat = _reservedPreview.Habitat;
                 Previews.Remove(_reservedPreview);
@@ -2310,7 +2172,6 @@ public sealed class Plugin : BasePlugin
         _reservedMaster = null;
         _reservationInjected = false;
         _catchConfirmed = false;
-        _strictHoldLogged = false;
         _nextRefreshTime = Time.time + 1.25f;
     }
 
@@ -2333,23 +2194,21 @@ public sealed class Plugin : BasePlugin
         [HarmonyPrefix]
         private static void FishingStartPrefix(uint groupId, Vector3 buoyPosition)
         {
-            // A quick cast can land during field-entry settling. Resolve topology
-            // and the nearby pool synchronously so the cast never precedes its school.
-            if (!_populationInitialized && !_buildingPopulation)
+            CatchFlight.ScaledShadow = IntPtr.Zero;
+            if (!_enabled.Value || _buildingPopulation || !CheckConditions(Time.time, true))
+                return;
+            if (!_populationInitialized)
+                InitializePoolTopology();
+            if (!_populationInitialized)
+                return;
+            // Keep a player's visible target stable. A cast immediately after
+            // entering the field can precede the first scheduled visual.
+            if (CountLoadedVisuals() == 0)
             {
-                string signature = CurrentSignature(out _);
-                if (!string.IsNullOrEmpty(signature))
-                {
-                    if (signature != _conditionSignature)
-                    {
-                        ClearPopulation();
-                        _conditionSignature = signature;
-                    }
-                    InitializePoolTopology();
-                }
-            }
-            if (_populationInitialized && !_buildingPopulation)
                 RefreshNearbyPools();
+                while (PendingVisuals.Count > 0)
+                    CreateProceduralPreview(PendingVisuals.Dequeue());
+            }
             _fishingActive = true;
             SelectReservation(groupId, buoyPosition);
         }
@@ -2373,10 +2232,11 @@ public sealed class Plugin : BasePlugin
             if (!_reservationInjected)
             {
                 _reservationInjected = true;
-                _log.LogInfo(
-                    $"TARGET reserved group={groupId} item={__result.ItemId}; " +
-                    "native lottery row is valid while the fish approaches."
-                );
+                if (_verboseTrace.Value)
+                    _log.LogInfo(
+                        $"TARGET reserved group={groupId} item={__result.ItemId}; " +
+                        "native lottery row is valid while the fish approaches."
+                    );
             }
             return false;
         }
@@ -2387,55 +2247,94 @@ public sealed class Plugin : BasePlugin
         {
             if (!_fishingActive)
                 return true;
-
-            if (!_strictFiniteMode.Value)
-                return true;
-
-            if (_reservedPreview == null || !_reservedPreview.FinalBiteReady)
-            {
-                if (!_strictHoldLogged)
-                {
-                    _strictHoldLogged = true;
-                    _log.LogInfo(
-                        _reservedPreview == null
-                            ? "STRICT holding native bite: no finite fish owns this bobber."
-                            : _reservedPreview.ReachedBobber
-                                ? $"STRICT holding native bite while item={_reservedMaster.ItemId} test-nibbles."
-                                : $"STRICT holding native bite while item={_reservedMaster.ItemId} pursues bobber."
-                    );
-                }
+            Preview fish = _reservedPreview;
+            if (fish == null)
+                return !_strictFiniteMode.Value;
+            if (fish.Bites?.Waiting != true)
                 return false;
-            }
 
-            if (_strictHoldLogged)
-                _log.LogInfo("STRICT final visible bite reached bobber; releasing native bite pipeline.");
-            _strictHoldLogged = false;
-            if (_reservedPreview.Object != null)
-            {
-                ScatterNearbyFish(_reservedPreview, _reservedPreview.PursuitTarget);
-                _reservedPreview.Object.SetActive(false);
-            }
-            _log.LogInfo(
-                $"TARGET bite committed item={_reservedMaster.ItemId}; silhouette hidden for splash/result."
-            );
+            fish.Bites.Commit();
+            MoveToBite(fish, 1f);
+            ScatterNearbyFish(fish, fish.PursuitTarget);
+            if (_verboseTrace.Value)
+                _log.LogInfo($"TARGET reel cue item={fish.Master.ItemId} splash={fish.Bites.Taps + 1}");
             return true;
         }
 
-        [HarmonyPatch(typeof(PlayerActionFishingRod), "UpdateAction")]
+        [HarmonyPatch(typeof(PlayerActionFishingRod), nameof(PlayerActionFishingRod.UpdateAction))]
         [HarmonyPrefix]
         private static void PlayerUpdateActionPrefix(PlayerActionFishingRod __instance)
         {
-            if (!_fishingActive || !_strictFiniteMode.Value)
+            if (!_fishingActive)
                 return;
 
-            // UpdateAction owns the hidden timer which calls DecideFish. Merely
-            // rejecting DecideFish is too late: its caller continues into the
-            // bite/catch animation after the skipped call. Keep the timer below
-            // its threshold until a visible finite fish completes its final
-            // nibble, then make that same native transition immediately.
-            if (_reservedPreview == null || !_reservedPreview.FinalBiteReady)
-                __instance.fishingHitTimer = 0f;
+            // Block idle rolls before alignment and after commitment. Rejecting
+            // DecideFish alone would leave the game's hit animation running.
+            BiteSequence bites = _reservedPreview?.Bites;
+            if (bites == null || !bites.Waiting)
+            {
+                if (bites?.Hooked != true && (_reservedPreview != null || _strictFiniteMode.Value))
+                    __instance.fishingHitTimer = -Time.deltaTime;
+                return;
+            }
+            __instance.fishingStrikeCount = bites.StrikeCount;
         }
+
+        [HarmonyPatch(typeof(PlayerActionFishingRod), nameof(PlayerActionFishingRod.UpdateAction))]
+        [HarmonyPostfix]
+        private static void PlayerUpdateActionPostfix(PlayerActionFishingRod __instance)
+        {
+            Preview fish = _reservedPreview;
+            BiteSequence bites = fish?.Bites;
+            if (!_fishingActive || bites == null)
+                return;
+            if (bites.Waiting)
+            {
+                // The rod increments 0 -> 1 only when it actually triggers
+                // FishingStrike. Its new interval already belongs to the next bite.
+                bool strike = __instance.fishingStrikeCount == 1;
+                if (strike)
+                {
+                    bites.ObserveStrike();
+                    if (_verboseTrace.Value)
+                        _log.LogInfo($"TARGET strike {bites.Taps}/{bites.Total} item={fish.Master.ItemId}");
+                }
+                MoveToBite(fish, bites.Contact(__instance.fishingHitTimer,
+                    __instance.fishingHitTime, Time.time, _nibbleCycleSeconds.Value), strike && bites.Taps == 1);
+            }
+            else if (bites.InReelWindow && bites.Missed(__instance.fishingInHitTimer, Time.deltaTime))
+            {
+                // Release once, before the native cancel callbacks can fire.
+                // Keep the empty-cast gate in place until the rod ends the cast.
+                _reservedPreview = null;
+                _reservedMaster = null;
+                StartEscape(fish);
+                __instance.CancelFishing(false);
+            }
+        }
+
+        [HarmonyPatch(typeof(FishManager), nameof(FishManager.SetBuoyEffect))]
+        [HarmonyPrefix]
+        private static void SetBuoyEffectPrefix(string animationName)
+        {
+            if (animationName == "FishingRod_Strike")
+                _reservedPreview?.Bites?.Splash(Time.time);
+        }
+
+        [HarmonyPatch(typeof(FishManager), nameof(FishManager.FishBattleStart))]
+        [HarmonyPrefix]
+        private static void FishBattleStartPrefix()
+        {
+            // This runs every frame of the hit window. Hide the preview as the
+            // native fishing shadow takes over, once per cast.
+            Preview fish = _reservedPreview;
+            if (fish?.Bites?.OpenWindow() == true && fish.Object != null)
+                fish.Object.SetActive(false);
+        }
+
+        [HarmonyPatch(typeof(FishManager), nameof(FishManager.StartBattle))]
+        [HarmonyPrefix]
+        private static void StartBattlePrefix() => _reservedPreview?.Bites?.StartBattle();
 
         [HarmonyPatch(typeof(FishManager), nameof(FishManager.ForceFishingEnd))]
         [HarmonyPostfix]
@@ -2464,9 +2363,10 @@ public sealed class Plugin : BasePlugin
             if (_fishingActive && _reservedPreview != null && data != null)
             {
                 _catchConfirmed = true;
-                _log.LogInfo(
-                    $"TARGET catch confirmed by rod result item={_reservedMaster.ItemId}."
-                );
+                if (_verboseTrace.Value)
+                    _log.LogInfo(
+                        $"TARGET catch confirmed by rod result item={_reservedMaster.ItemId}."
+                    );
             }
         }
 

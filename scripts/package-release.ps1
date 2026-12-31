@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$GameDirectory = 'C:\Program Files (x86)\Steam\steamapps\common\STORY OF SEASONS Grand Bazaar',
-    [string]$Version = '0.15.2'
+    [string]$Version = '0.18.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,8 +37,13 @@ Copy-Item -LiteralPath $dll -Destination $pluginRoot
 Copy-Item -LiteralPath $config -Destination $configRoot
 Copy-Item -LiteralPath $releaseReadme -Destination $stageRoot
 
+Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE-CODE') -Destination $stageRoot
+Copy-Item -LiteralPath (Join-Path $repoRoot 'CREDITS.md') -Destination $stageRoot
 Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $archive -CompressionLevel Optimal
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath (Join-Path $distRoot 'checksums.sha256') -Value "$hash  $([IO.Path]::GetFileName($archive))"
+Get-ChildItem -LiteralPath $distRoot -File -Filter 'RoamingFishPreviews-v*.zip' |
+    Sort-Object Name | ForEach-Object {
+        "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+    } | Set-Content -LiteralPath (Join-Path $distRoot 'checksums.sha256') -Encoding ascii
 Write-Host "Created $archive"
 Write-Host "SHA-256: $hash"

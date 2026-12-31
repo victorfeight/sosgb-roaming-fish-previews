@@ -143,23 +143,26 @@ fish pursues the bobber and its exact `FishingMasterData` row is reserved.
 Native analysis and the 0.7.0 runtime exception show that the rod action calls
 `FishWaitingStart` independently; suppressing `LotteryFish` therefore let the
 state advance with a null `decideFish`. Version 0.14.0 lets the lottery complete
-immediately and supplies the reserved row, making `decideFish` valid. Strict
-mode retains `DecideFish` as a final safety gate, but native disassembly exposed
-an important caller-side detail: `PlayerActionFishingRod.UpdateAction` continues
-into its bite animation after invoking `DecideFish`, even when a Harmony prefix
-skips that callee. Version 0.15.0 therefore parks the rod's `fishingHitTimer`
-below `fishingHitTime` until the pursuing visible fish reaches its final bite,
-then releases that same native transition. An off-target cast has a valid
-internal waiting row, never enters the phantom catch sequence, and remains
-natively cancelable. Every
-matching lottery call receives the reservation until the lifecycle finishes.
-The reservation remains fixed for the cast. Version 0.14.0 holds `DecideFish`
-through 1-3 visible approach/retreat test nibbles, hides the silhouette, and
-releases the native pipeline only on the final hook/splash. A non-null rod
-result, `FinishFishing`, or `isMiniGameFishingWin` confirms consumption.
-`EndFishing` is deliberately not treated as failure because runtime traces show
-that it fires at the hook transition. Only true end/cancel paths without a win
-reactivate the silhouette and make it accelerate away into the recovery queue.
+immediately and supplies the reserved row, making `decideFish` valid. In 0.18.0
+the rod timer stays parked until the fish faces the bobber. Strict mode also
+parks it for empty casts. Skipping `DecideFish` alone would still set the
+rod's hit animation flag.
+
+For an aligned fish, `UpdateAction` advances `fishingHitTimer` toward the
+game's own `fishingHitTime`. The first strike count (0) rolls 100 on this
+build, yielding a test splash under normal hit odds. The cap (4) forces
+the final bite. We roll one inclusive total and set only the current rod's
+counter. The 0 to 1 increment confirms a real strike. `SetBuoyEffect` for
+`FishingRod_Strike` releases the recoil once, with resumed idle time as a
+fallback. `DecideFish` commits the final bite.
+
+`FishBattleStart` runs each frame of the reel window. `StartBattle` runs
+only on accepted input. Both accepted input and timeout reset
+`fishingInHitTimer` to zero. After a timeout the plugin detaches the fish
+and calls the rod's normal cancel path. A missed or cancelled target uses
+its own school's scatter movement and becomes eligible again after escape.
+Only wins consume a fish. `EndFishing` may fire at the hook transition and
+does not signal a loss.
 
 This makes the system location-accurate and condition-accurate without changing
 inventory or save data. Like Animal Crossing, the silhouette communicates a
