@@ -1,3 +1,27 @@
+# Living Waters v0.18.1
+
+Living Waters by **catalystwyrm** for **STORY OF SEASONS: Grand Bazaar** on Steam.
+
+## What's changed
+
+- The mod reads fishing areas in bulk and spreads initial pool setup across frames. Fish of the same type share mesh calculations, and the mod reuses distance checks while you stand still.
+- On the inspected game build, new checks avoid unsupported velocity changes during map transitions and handle cases where the rod animator or the buoy cleanup routine is missing a resource.
+- Optional performance logs now show peak times for each stage and count population updates over 16 ms.
+
+Fish counts, the one-to-four splash sequence, catch celebrations and the two-minute recovery timer are unchanged.
+
+## Install or upgrade
+
+1. Install BepInEx 6 Unity IL2CPP x64 and launch the game once if you haven't already.
+2. Close the game and back up your config. Download **RoamingFishPreviews-v0.18.1.zip** from Assets.
+3. Extract it beside `SOSGrandBazaar.exe` and merge the BepInEx folder. Upgrading from 0.18.0? You can replace just `RoamingFishPreviews.dll` and keep your config and meshes. The new option appears on launch.
+
+The ZIP includes one plugin and the default config. Game assets are excluded. See the [installation and settings guide](https://github.com/victorfeight/sosgb-roaming-fish-previews/blob/v0.18.1/README.md) for earlier versions and optional mesh setup.
+
+## Known issues
+
+Unity can still report `Invalid Layer Index '7'` when the fishing rod finishes an action. The warning appeared in playtesting without an accompanying exception. A brief hitch can also occur when fish first load. To restore the game's original cleanup behavior, set `GuardGameCleanup = false` under `[Compatibility]` and restart.
+
 # Living Waters v0.18.0
 
 Roaming Fish Previews is now **Living Waters** by catalystwyrm. The plugin filename and config path stay the same.

@@ -1,6 +1,8 @@
 using RoamingFishPreviews;
 using System.Diagnostics;
 
+PopulationChecks.Run();
+
 static void Check(bool ok, string reason)
 {
     if (!ok) throw new InvalidOperationException(reason);

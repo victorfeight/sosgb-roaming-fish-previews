@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.1
+
+- Read water cells in bulk and split initial pool setup across frames.
+- Reuse mesh data and stationary distance checks. Stagger fish updates after a hitch.
+- Add per-stage peak timings and a count of population updates over 16 ms.
+- Add checks for kinematic player freezes, rod cleanup and late buoy release on the inspected build. Set `GuardGameCleanup = false` and restart to opt out.
+- Known issue. Unity may still log `Invalid Layer Index '7'` at the end of a fishing action.
+
 ## 0.18.0
 
 - The shadow follows the rod timer through one to four splashes per targeted cast, including the reel cue.

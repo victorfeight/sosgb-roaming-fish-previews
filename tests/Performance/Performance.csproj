@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/RoamingFishPreviews/SwimMath.cs" Link="SwimMath.cs" />
+    <Compile Include="../../src/RoamingFishPreviews/PoolGrid.cs" Link="PoolGrid.cs" />
   </ItemGroup>
 </Project>

@@ -59,3 +59,22 @@ internal static class SchoolPolicy
 
     internal static float Recovery(float now, float seconds) => now + Math.Clamp(seconds, 15f, 600f);
 }
+
+internal static class SwimMath
+{
+    // After a hitch, stagger overdue work again instead of letting every
+    // unloaded or late fish update on consecutive frames forever in sync.
+    internal static float NextUpdate(float due, float now, float period, float offset)
+    {
+        float next = due + period;
+        return next > now ? next : now + (0.5f + offset * 0.5f) * period;
+    }
+
+    internal static float DeltaHeading(float from, float to)
+    {
+        float delta = (to - from) % 360f;
+        if (delta > 180f) return delta - 360f;
+        if (delta <= -180f) return delta + 360f;
+        return delta;
+    }
+}

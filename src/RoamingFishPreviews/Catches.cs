@@ -35,7 +35,11 @@ public sealed partial class Plugin
             catch (Exception e) { Log.LogWarning($"Catch scaling inactive. {e.Message}"); }
         }
 
-        if (_revealMode.Value == RevealMode.Vanilla || plugins.ContainsKey("com.vic.sosgb.catchreveals"))
+        bool reveals = _revealMode.Value != RevealMode.Vanilla &&
+            !plugins.ContainsKey("com.vic.sosgb.catchreveals");
+        bool guards = Config.Bind("Compatibility", "GuardGameCleanup", true,
+            "Avoid invalid kinematic velocity and rod layer calls and late buoy release on the inspected build. Restart after editing.").Value;
+        if (!reveals && !guards)
             return;
         try
         {
@@ -45,16 +49,27 @@ public sealed partial class Plugin
             using var sha = SHA256.Create();
             if (Convert.ToHexString(sha.ComputeHash(file)) != InspectedAssembly)
             {
-                Log.LogWarning("Unrecognized game build. Catch Reveals will stay inactive.");
+                Log.LogWarning("Unrecognized game build. Cleanup fixes and extra catch reveals will stay inactive.");
                 return;
             }
+            if (guards)
+            {
+                try
+                {
+                    harmony.PatchAll(typeof(Compatibility));
+                    Log.LogInfo("Game cleanup guards enabled.");
+                }
+                catch (Exception e) { Log.LogWarning($"Cleanup guard setup incomplete. {e.Message}"); }
+            }
+            if (!reveals)
+                return;
             harmony.PatchAll(typeof(CatchReveals));
             _revealReady = true;
             Log.LogInfo($"Catch reveals enabled ({_revealMode.Value}).");
         }
         catch (Exception e)
         {
-            Log.LogWarning($"Catch Reveals inactive. {e.Message}");
+            Log.LogWarning($"Build check or catch reveal setup failed. {e.Message}");
         }
     }
 

@@ -55,27 +55,42 @@ two-minute recovery interval alone.
 On the inspected PC build the plugin requests the game's original hold-up
 sequence by overriding one presentation lookup before the history update.
 An unknown GameAssembly build disables extra reveals. Other mods that alter
-win handling or fishing history may conflict. The 0.18.0 bite changes have
-passed offline tests. In-game timing still needs verification.
+win handling or fishing history may conflict.
 
 ## Install
 
 1. Install and initialize **BepInEx 6 Unity IL2CPP x64** for the game.
    The old `6.0.0-pre.1` release is unsuitable.
-2. Close the game and back up your config. Download [RoamingFishPreviews-v0.18.0.zip](https://github.com/victorfeight/sosgb-roaming-fish-previews/releases/download/v0.18.0/RoamingFishPreviews-v0.18.0.zip).
+2. Close the game and back up your config. Download [RoamingFishPreviews-v0.18.1.zip](https://github.com/victorfeight/sosgb-roaming-fish-previews/releases/download/v0.18.1/RoamingFishPreviews-v0.18.1.zip).
 3. Extract it into the game directory and merge the `BepInEx` folder.
 
-The log should show `Living Waters 0.18.0 loaded`.
+Upgrading from 0.18.0? Replace just `RoamingFishPreviews.dll` to keep your
+settings. BepInEx adds the new option on launch. Keep existing meshes.
+The startup log should show `Living Waters 0.18.1 loaded`.
 Settings are in `BepInEx/config/com.vic.sosgb.roamingfishpreviews.cfg`.
 The preset uses 2-4 fish per pool, up to 6 loaded visuals, and recovery
 of one missing fish per nearby pool every 120 seconds. Replace the old preset
 or update the Population section to get these values on an existing install.
 The new load and unload distances are 16 and 23 metres.
 
-For diagnostics, turn on `PerformanceLog` under Diagnostics. Once a minute
-the plugin reports mean and peak population update times in `LogOutput.log`.
-These timings exclude rendering, asynchronous prefab callbacks and separate
-fishing hooks. Use `VerboseTrace` only for per-event debugging.
+In 0.18.1, `GuardGameCleanup` under `[Compatibility]` is enabled on the
+inspected game build. It avoids setting velocities when the player body is
+kinematic, checks the rod animator and skips releasing a
+buoy through a destroyed resource manager. The player freeze fix applies
+during map changes and other kinematic freezes. To restore the stock behavior,
+set this option to false and restart.
+
+**Known issue.** Unity may still log `Invalid Layer Index '7'` in
+`PlayerActionFishingRod.EndAction` after fishing. The warning appeared in
+playtesting without an accompanying exception. Initial fish setup can still
+cause a brief hitch.
+
+Enable `PerformanceLog` under `[Diagnostics]` for one summary per minute in
+`LogOutput.log`. The main population timer reports mean, maximum and the
+number of ticks above 16 ms. Each stage also has a peak in milliseconds.
+Peaks may occur on different frames. Cast setup and native prefab callbacks
+can happen outside the main tick. These timings exclude rendering.
+Use `VerboseTrace` only for per-event debugging.
 
 To uninstall, remove `BepInEx/plugins/RoamingFishPreviews` and its config.
 The mod does not write saves or change original game assets.
@@ -107,6 +122,7 @@ and [credits](CREDITS.md).
 
 ## Offline checks
 
+Run `dotnet run -c Release --project tests/Cleanup` for simulated player, rod and teardown states.
 Run `dotnet run -c Release --project tests/Bites` for simulated rod timing and misses.
 Run `dotnet run -c Release --project tests/Catches` for modes, records and scaling.
 Run `dotnet run -c Release --project tests/Performance` with .NET 6 installed.

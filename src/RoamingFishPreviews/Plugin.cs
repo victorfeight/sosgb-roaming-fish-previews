@@ -20,7 +20,7 @@ public sealed partial class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.vic.sosgb.roamingfishpreviews";
     public const string PluginName = "Living Waters";
-    public const string PluginVersion = "0.18.0";
+    public const string PluginVersion = "0.18.1";
 
     private sealed class ExtractedMeshData
     {
@@ -28,6 +28,8 @@ public sealed partial class Plugin : BasePlugin
         public Vector3[] Normals;
         public Vector2[] Uvs;
         public int[] Indices;
+        public SwimWave[] Waves;
+        public float AxisLength;
     }
 
     private sealed class BendMesh
@@ -49,6 +51,7 @@ public sealed partial class Plugin : BasePlugin
         public readonly List<Vector2Int> SpawnCells = new();
         public float NextSpawnAttempt;
         public float NearestDistanceSquared = float.MaxValue;
+        public Vector3 LastScanPosition;
         public bool SchoolInitialized;
         public int SchoolCapacity;
         public float NextRespawnTime;
@@ -69,6 +72,7 @@ public sealed partial class Plugin : BasePlugin
         public Mesh OwnedMesh;
         public GameObject NativeObject;
         public float Phase;
+        public float UpdateOffset;
         public float NextFlexTime;
         public float LastFlexTime;
         public float LastMotionTime;
@@ -248,7 +252,7 @@ public sealed partial class Plugin : BasePlugin
         _verboseTrace = Config.Bind("Diagnostics", "VerboseTrace", false,
             "Log population construction and preview-to-catch reservations.");
         _performanceLog = Config.Bind("Diagnostics", "PerformanceLog", false,
-            "Once a minute, log main population tick cost (excludes rendering and asynchronous prefab callbacks).");
+            "Report population timing and stage peaks once a minute, including separate prefab and cast timings.");
         _log = Log;
         _meshPayloadRoot = Path.Combine(
             Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty,
@@ -353,6 +357,8 @@ public sealed partial class Plugin : BasePlugin
         UpdatePopulation();
         long elapsed = Stopwatch.GetTimestamp() - start;
         _tickSum += elapsed;
+        if (elapsed > Stopwatch.Frequency * 16 / 1000)
+            _slowTicks++;
         _tickMax = Math.Max(_tickMax, elapsed);
         if (++_tickCount == 1)
             _nextPerformanceLog = Time.realtimeSinceStartup + 60f;
@@ -361,7 +367,9 @@ public sealed partial class Plugin : BasePlugin
             double ms = 1000.0 / Stopwatch.Frequency;
             _log.LogInfo($"PERF population tick mean={ms * _tickSum / _tickCount:F3}ms " +
                 $"max={ms * _tickMax:F3}ms ticks={_tickCount} scans={_scanCount} " +
-                $"flexes={_flexCount} loaded={CountLoadedVisuals()}");
+                $"flexes={_flexCount} loaded={CountLoadedVisuals()} " + StageSummary(ms));
+            Array.Clear(Peak);
+            _slowTicks = 0;
             _tickSum = _tickMax = 0;
             _tickCount = _scanCount = _flexCount = 0;
         }
@@ -402,32 +410,47 @@ public sealed partial class Plugin : BasePlugin
     private static void UpdatePopulation()
     {
         float now = Time.time;
-        if (_fishingActive)
+        if (!_fishingActive)
         {
-            UpdatePreviewMotion();
-            return;
+            using var conditions = new Timer(Stage.Conditions);
+            if (!CheckConditions(now, false) || _dryField)
+                return;
         }
-        if (!CheckConditions(now, false) || _dryField)
-            return;
-
         if (Previews.Count != 0)
         {
-            UpdatePreviewMotion();
-            UpdateRunningDisturbance();
+            using var motion = new Timer(Stage.Motion);
+            UpdatePreviewMotion(now);
+            if (!_fishingActive)
+                UpdateRunningDisturbance(now);
         }
+        if (_fishingActive)
+            return;
         if (now < _nextRefreshTime || _buildingPopulation)
             return;
 
+        // Separate cold topology, first lottery scan and prefab work. A cast
+        // can still initialize its target immediately in FishingStartPrefix.
         if (!_populationInitialized)
-            InitializePoolTopology();
-        if (_populationInitialized && now >= _nextPoolScanTime)
         {
+            using var topology = new Timer(Stage.Topology);
+            InitializePoolTopology();
+            return;
+        }
+        if (now >= _nextPoolScanTime)
+        {
+            using var scan = new Timer(Stage.Scan);
             _nextPoolScanTime = now + 0.5f;
+            bool firstScan = Previews.Count == 0;
             RefreshNearbyPools();
+            if (firstScan)
+                return;
         }
         // Avoid allocating all prefabs, materials and meshes in the same frame.
         if (PendingVisuals.Count > 0)
+        {
+            using var visual = new Timer(Stage.Visual);
             CreateProceduralPreview(PendingVisuals.Dequeue());
+        }
     }
 
     private static void InitializePoolTopology()
@@ -498,10 +521,16 @@ public sealed partial class Plugin : BasePlugin
         _scanCount++;
         foreach (Habitat habitat in Habitats)
         {
-            float nearest = float.MaxValue;
-            foreach (Vector3 center in habitat.Centers.Values)
-                nearest = Math.Min(nearest, HorizontalSquared(center, _populationOrigin));
-            habitat.NearestDistanceSquared = nearest;
+            float nearest = habitat.NearestDistanceSquared;
+            if (nearest == float.MaxValue || habitat.LastScanPosition.x != _populationOrigin.x ||
+                habitat.LastScanPosition.z != _populationOrigin.z)
+            {
+                nearest = float.MaxValue;
+                foreach (Vector3 center in habitat.Centers.Values)
+                    nearest = Math.Min(nearest, HorizontalSquared(center, _populationOrigin));
+                habitat.NearestDistanceSquared = nearest;
+                habitat.LastScanPosition = _populationOrigin;
+            }
             if (nearest > loadDistance * loadDistance)
                 continue;
             if (!habitat.SchoolInitialized)
@@ -684,15 +713,15 @@ public sealed partial class Plugin : BasePlugin
             return false;
         layerCount = layers.Count;
 
-        for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
+        for (int layerIndex = 0; layerIndex < layerCount; layerIndex++)
         {
             FieldAttributeParam layer = layers[layerIndex];
-            if (layer?.FieldLayer?.Area == null || layer.ParameterizedLayerAttributes == null)
+            var attributes = layer?.ParameterizedLayerAttributes;
+            if (attributes == null || layer.FieldLayer?.Area == null)
                 continue;
-            for (int attributeIndex = 0; attributeIndex < layer.ParameterizedLayerAttributes.Count; attributeIndex++)
+            for (int attributeIndex = 0, count = attributes.Count; attributeIndex < count; attributeIndex++)
             {
-                ParameterizedLayerAttribute attribute =
-                    layer.ParameterizedLayerAttributes[attributeIndex];
+                ParameterizedLayerAttribute attribute = attributes[attributeIndex];
                 attributeCount++;
                 if (attribute == null || attribute.Attribute != LayerAttribute.FishingPossible)
                     continue;
@@ -722,19 +751,13 @@ public sealed partial class Plugin : BasePlugin
 
     private static void AddConnectedPools(FieldAttributeParam layer, uint groupId)
     {
-        var indices = layer.FieldLayer.Area.BitIndices;
-        if (indices == null || indices.Count == 0)
+        var bits = layer.FieldLayer.Area.Bits;
+        if (bits == null || bits.Length == 0)
             return;
-
-        // Store plain integer keys: no Unity equality or coordinate calls
-        // during periodic scans and neighborhood lookups.
-        var fieldData = layer.FieldData;
-        var remaining = new HashSet<(int X, int Y)>();
-        for (int i = 0, count = indices.Count; i < count; i++)
-        {
-            Vector2Int grid = fieldData.ToGridPosition(indices[i]);
-            remaining.Add((grid.x, grid.y));
-        }
+        var data = layer.FieldData;
+        var grid = new PoolGrid(data.Width, data.GridSize, data.CenterX, data.CenterY);
+        var remaining = grid.Cells(bits.AsSpan());
+        GC.KeepAlive(bits);
 
         var queue = new Queue<(int X, int Y)>();
         var cells = new List<(int X, int Y)>(remaining);
@@ -747,7 +770,8 @@ public sealed partial class Plugin : BasePlugin
             while (queue.Count > 0)
             {
                 var current = queue.Dequeue();
-                pool.Centers[current] = GridWorldPosition(fieldData, new Vector2Int(current.X, current.Y));
+                var center = grid.Center(current.X, current.Y);
+                pool.Centers[current] = new Vector3 { x = center.X, z = center.Z };
                 foreach (var step in Directions)
                 {
                     var neighbor = (current.X + step.X, current.Y + step.Y);
@@ -813,23 +837,6 @@ public sealed partial class Plugin : BasePlugin
 
     private static string _lastPositionSource = string.Empty;
 
-    private static Vector3 GridWorldPosition(FieldData fieldData, Vector2Int grid)
-    {
-        Vector3 converted = fieldData.ToWorldPosition(ref grid);
-        if (IsFinite(converted) &&
-            (Math.Abs(converted.x) > 0.001f || Math.Abs(converted.z) > 0.001f))
-            return converted;
-
-        // Native FieldData.ToWorldPosition is this cell-centre transform. The
-        // X axis is reversed by the game's world/grid convention.
-        float halfGrid = fieldData.GridSize * 0.5f;
-        return new Vector3(
-            fieldData.CenterX - (grid.x * fieldData.GridSize + halfGrid),
-            0f,
-            grid.y * fieldData.GridSize + halfGrid - fieldData.CenterY
-        );
-    }
-
     private static bool IsFinite(Vector3 value) =>
         !float.IsNaN(value.x) && !float.IsInfinity(value.x) &&
         !float.IsNaN(value.y) && !float.IsInfinity(value.y) &&
@@ -893,10 +900,11 @@ public sealed partial class Plugin : BasePlugin
         preview.VisualId++;
         preview.HasFlexHeading = false;
         preview.LastMotionTime = preview.LastFlexTime = Time.time;
-        preview.NextMotionTime = preview.LastMotionTime + (float)PlacementRandom.NextDouble() / 30f;
-        preview.NextFlexTime = preview.LastFlexTime + (float)PlacementRandom.NextDouble() / 15f;
-        root.transform.position = preview.WaterPoint + new Vector3(0f, _surfaceOffset.Value, 0f);
-        root.transform.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
+        preview.UpdateOffset = (float)PlacementRandom.NextDouble();
+        preview.NextMotionTime = preview.LastMotionTime + preview.UpdateOffset / 30f;
+        preview.NextFlexTime = preview.LastFlexTime + (1f - preview.UpdateOffset) / 15f;
+        preview.Root.SetPositionAndRotation(preview.WaterPoint + new Vector3(0f, _surfaceOffset.Value, 0f),
+            Quaternion.Euler(0f, preview.Heading, 0f));
 
         float averageCentimeters = Math.Max(1f, preview.Master.AverageSize);
         float targetLength = Mathf.Clamp(
@@ -906,7 +914,7 @@ public sealed partial class Plugin : BasePlugin
         ) * Mathf.Clamp(_shadowSize.Value, 0.5f, 1.75f);
         float widthRatio = ShadowWidthRatio(preview.Master.ShadowModelId);
         preview.TargetLength = targetLength;
-        root.transform.localScale = new Vector3(targetLength, targetLength, targetLength);
+        preview.Root.localScale = new Vector3(targetLength, targetLength, targetLength);
 
         Mesh mesh = CreateFishSilhouetteMesh(widthRatio, preview.Master.ShadowModelId);
         preview.OwnedMesh = mesh;
@@ -985,6 +993,7 @@ public sealed partial class Plugin : BasePlugin
         {
             resources.InstantiatePrefab(modelId, preview.Root, new Action<GameObject>(native =>
             {
+                using var callback = new Timer(Stage.Callback);
                 if (native == null)
                     return;
                 if (_generation != requestedGeneration || preview.VisualId != requestedVisual ||
@@ -1038,7 +1047,7 @@ public sealed partial class Plugin : BasePlugin
                     try
                     {
                         Mesh clone;
-                        if (TryCreateExtractedMesh(modelId, out clone))
+                        if (TryCreateExtractedMesh(modelId, out clone, out var data))
                             extractedMeshes++;
                         else if (source.isReadable)
                         {
@@ -1050,7 +1059,7 @@ public sealed partial class Plugin : BasePlugin
                         clone.MarkDynamic();
                         filters[index].sharedMesh = clone;
                         preview.OwnedNativeMeshes.Add(clone);
-                        if (RegisterBendMesh(preview, clone))
+                        if (RegisterBendMesh(preview, clone, data))
                             bendableMeshes++;
                     }
                     catch (Exception exception)
@@ -1117,10 +1126,10 @@ public sealed partial class Plugin : BasePlugin
         }
     }
 
-    private static bool TryCreateExtractedMesh(string modelId, out Mesh mesh)
+    private static bool TryCreateExtractedMesh(string modelId, out Mesh mesh, out ExtractedMeshData data)
     {
         mesh = null;
-        if (!TryLoadExtractedMesh(modelId, out ExtractedMeshData data))
+        if (!TryLoadExtractedMesh(modelId, out data))
             return false;
         mesh = new Mesh { name = $"{modelId}_ExtractedWritable" };
         mesh.vertices = data.Vertices;
@@ -1208,41 +1217,35 @@ public sealed partial class Plugin : BasePlugin
         }
     }
 
-    private static bool RegisterBendMesh(Preview preview, Mesh mesh)
+    private static bool RegisterBendMesh(Preview preview, Mesh mesh, ExtractedMeshData source)
     {
         if (mesh == null || !mesh.isReadable)
             return false;
-        Vector3[] vertices;
-        Vector3[] normals;
-        try
-        {
-            vertices = mesh.vertices;
-            normals = mesh.normals;
-        }
-        catch
-        {
-            return false;
-        }
+        // Writable payloads already contain the rest pose. Native readable
+        // clones without a payload still need their own readback.
+        source ??= new ExtractedMeshData { Vertices = mesh.vertices, Normals = mesh.normals };
+        var vertices = source.Vertices;
+        var normals = source.Normals;
         if (vertices == null || vertices.Length == 0)
             return false;
 
-        float minimum = float.MaxValue;
-        float maximum = float.MinValue;
-        for (int index = 0; index < vertices.Length; index++)
+        if (source.Waves == null)
         {
-            float axis = vertices[index].y;
-            minimum = Math.Min(minimum, axis);
-            maximum = Math.Max(maximum, axis);
+            float minimum = float.MaxValue, maximum = float.MinValue;
+            foreach (var vertex in vertices)
+            {
+                minimum = Math.Min(minimum, vertex.y);
+                maximum = Math.Max(maximum, vertex.y);
+            }
+            float length = maximum - minimum;
+            if (length < 0.001f)
+                return false;
+            source.AxisLength = length;
+            source.Waves = new SwimWave[vertices.Length];
+            for (int i = 0; i < vertices.Length; i++)
+                source.Waves[i] = new SwimWave(1f - Math.Clamp((vertices[i].y - minimum) / length, 0f, 1f));
         }
-        float length = maximum - minimum;
-        if (length < 0.001f)
-            return false;
-        var waves = new SwimWave[vertices.Length];
-        for (int i = 0; i < vertices.Length; i++)
-        {
-            float axis = vertices[i].y;
-            waves[i] = new SwimWave(1f - Math.Clamp((axis - minimum) / length, 0f, 1f));
-        }
+        // Only immutable data is shared. Every fish owns its own output buffers.
         preview.BendMeshes.Add(new BendMesh
         {
             Mesh = mesh,
@@ -1254,8 +1257,8 @@ public sealed partial class Plugin : BasePlugin
             WorkingNormals = normals != null && normals.Length == vertices.Length
                 ? new Il2CppStructArray<Vector3>(normals.Length)
                 : null,
-            Waves = waves,
-            AxisLength = length,
+            Waves = source.Waves,
+            AxisLength = source.AxisLength,
         });
         return true;
     }
@@ -1406,9 +1409,8 @@ public sealed partial class Plugin : BasePlugin
         return 0.24f;
     }
 
-    private static void UpdatePreviewMotion()
+    private static void UpdatePreviewMotion(float now)
     {
-        float now = Time.time;
         if (Time.deltaTime <= 0f)
             return;
         float radius = Mathf.Clamp(_roamRadius.Value, 0f, 0.42f);
@@ -1416,12 +1418,14 @@ public sealed partial class Plugin : BasePlugin
         for (int index = Previews.Count - 1; index >= 0; index--)
         {
             Preview preview = Previews[index];
-            if (preview.Root is null || preview.Root == null)
+            if (preview.Root is null)
                 continue;
-
-            if (preview.Pursuing && !preview.Object.activeSelf)
+            bool flexDue = now >= preview.NextFlexTime && preview.BendMeshes.Count != 0;
+            if (!preview.Pursuing && !preview.Scattering && !flexDue && now < preview.NextMotionTime)
                 continue;
-            if (now >= preview.NextFlexTime && preview.BendMeshes.Count != 0)
+            if (preview.Root == null || (preview.Pursuing && !preview.Object.activeSelf))
+                continue;
+            if (flexDue)
                 UpdateBodyFlex(preview, now);
 
             if (preview.Pursuing)
@@ -1503,10 +1507,10 @@ public sealed partial class Plugin : BasePlugin
                 continue;
             float period = HorizontalSquared(preview.WaterPoint, _populationOrigin) > 100f
                 ? 1f / 12f : 1f / 30f;
-            preview.NextMotionTime = Math.Max(now, preview.NextMotionTime + period);
+            preview.NextMotionTime = SwimMath.NextUpdate(preview.NextMotionTime, now, period, preview.UpdateOffset);
             float elapsed = Math.Clamp(now - preview.LastMotionTime, 0f, 0.12f);
             preview.LastMotionTime = now;
-            UpdateRoamingSwim(preview, radius, speed, elapsed);
+            UpdateRoamingSwim(preview, radius, speed, elapsed, now);
         }
     }
 
@@ -1517,18 +1521,19 @@ public sealed partial class Plugin : BasePlugin
         float rate = preview.Pursuing || preview.SwimmingAway ? 24f :
             HorizontalSquared(preview.WaterPoint, _populationOrigin) > 100f ? 6f : 15f;
         float period = 1f / rate;
-        preview.NextFlexTime = Math.Max(now, preview.NextFlexTime + period);
+        preview.NextFlexTime = SwimMath.NextUpdate(preview.NextFlexTime, now, period, 1f - preview.UpdateOffset);
         float flex = Math.Clamp(_bodyFlex.Value, 0f, 0.12f);
         if (flex <= 0.0001f)
             return;
         _flexCount++;
         float stepSeconds = Math.Clamp(now - preview.LastFlexTime, 0.001f, 0.25f);
         preview.LastFlexTime = now;
-        float movement = preview.Velocity.magnitude;
+        float movement = MathF.Sqrt(preview.Velocity.x * preview.Velocity.x +
+            preview.Velocity.z * preview.Velocity.z);
         float referenceSpeed = Math.Max(0.20f, _roamSpeed.Value);
-        float speedActivity = Mathf.Clamp01(movement / referenceSpeed);
-        float activity = Mathf.Lerp(0.48f, 1f, speedActivity);
-        float cyclesPerSecond = Mathf.Lerp(0.62f, 1.75f, speedActivity);
+        float speedActivity = Math.Clamp(movement / referenceSpeed, 0f, 1f);
+        float activity = 0.48f + 0.52f * speedActivity;
+        float cyclesPerSecond = 0.62f + 1.13f * speedActivity;
         preview.Phase += stepSeconds * Mathf.PI * 2f * cyclesPerSecond;
 
         if (!preview.HasFlexHeading)
@@ -1536,16 +1541,15 @@ public sealed partial class Plugin : BasePlugin
             preview.LastFlexHeading = preview.Heading;
             preview.HasFlexHeading = true;
         }
-        float signedTurnRate = Mathf.DeltaAngle(preview.LastFlexHeading, preview.Heading) /
-            stepSeconds;
+        float signedTurnRate = SwimMath.DeltaHeading(preview.LastFlexHeading, preview.Heading) / stepSeconds;
         preview.LastFlexHeading = preview.Heading;
-        float normalizedTurn = Mathf.Clamp(
+        float normalizedTurn = Math.Clamp(
             signedTurnRate / Math.Max(45f, _swimTurnRate.Value),
             -1f,
             1f
         );
-        float turnBlend = 1f - Mathf.Exp(-stepSeconds * 5.5f);
-        preview.TurnBend = Mathf.Lerp(preview.TurnBend, normalizedTurn, turnBlend);
+        float turnBlend = 1f - MathF.Exp(-stepSeconds * 5.5f);
+        preview.TurnBend += (normalizedTurn - preview.TurnBend) * turnBlend;
 
         var phase = SwimWave.Phase(preview.Phase);
         float scale = flex * activity;
@@ -1622,12 +1626,7 @@ public sealed partial class Plugin : BasePlugin
             preview.SwimTarget.y + _surfaceOffset.Value,
             Math.Min(1f, Time.deltaTime * 7f)
         );
-        preview.Root.position = current;
-        if (preview.Velocity.sqrMagnitude > 0.0025f)
-        {
-            preview.Heading = Mathf.Atan2(preview.Velocity.x, preview.Velocity.z) * 57.29578f;
-            preview.Root.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
-        }
+        ApplySwimPose(preview, current);
     }
 
     private static void ChooseScatterTarget(Preview preview)
@@ -1683,19 +1682,19 @@ public sealed partial class Plugin : BasePlugin
         return x * x + z * z;
     }
 
-    private static void UpdateRoamingSwim(Preview preview, float localRadius, float maximumSpeed, float elapsed)
+    private static void UpdateRoamingSwim(Preview preview, float localRadius, float maximumSpeed, float elapsed, float now)
     {
         Vector3 current = preview.Root.position;
         if (preview.NextSwimDecision <= 0f)
         {
             preview.SwimTarget = current;
-            preview.NextSwimDecision = Time.time;
+            preview.NextSwimDecision = now;
             preview.CruiseFactor = 0.65f;
         }
 
         Vector3 toTarget = preview.SwimTarget - current;
         toTarget.y = 0f;
-        if (Time.time >= preview.NextSwimDecision || toTarget.sqrMagnitude < 0.025f)
+        if (now >= preview.NextSwimDecision || toTarget.sqrMagnitude < 0.025f)
         {
             ChooseNextSwimTarget(preview, localRadius);
             toTarget = preview.SwimTarget - current;
@@ -1741,12 +1740,21 @@ public sealed partial class Plugin : BasePlugin
             preview.SwimTarget.y + _surfaceOffset.Value,
             Math.Min(1f, elapsed * 4f)
         );
-        preview.Root.position = current;
-        if (preview.Velocity.sqrMagnitude > 0.0025f)
+        ApplySwimPose(preview, current);
+    }
+
+    private static void ApplySwimPose(Preview preview, Vector3 position)
+    {
+        float x = preview.Velocity.x, z = preview.Velocity.z;
+        if (x * x + z * z <= 0.0025f)
         {
-            preview.Heading = Mathf.Atan2(preview.Velocity.x, preview.Velocity.z) * 57.29578f;
-            preview.Root.rotation = Quaternion.Euler(0f, preview.Heading, 0f);
+            preview.Root.position = position;
+            return;
         }
+        float yaw = MathF.Atan2(x, z);
+        preview.Heading = yaw * 57.29578f;
+        var (sine, cosine) = MathF.SinCos(yaw * 0.5f);
+        preview.Root.SetPositionAndRotation(position, new Quaternion(0f, sine, 0f, cosine));
     }
 
     private static void ChooseNextSwimTarget(Preview preview, float localRadius)
@@ -1883,11 +1891,11 @@ public sealed partial class Plugin : BasePlugin
             );
     }
 
-    private static void UpdateRunningDisturbance()
+    private static void UpdateRunningDisturbance(float now)
     {
         if (!_runScatterEnabled.Value || !_populationInitialized || Previews.Count == 0)
             return;
-        if (_hasPlayerMotionSample && Time.time - _lastPlayerMotionTime < 0.10f)
+        if (_hasPlayerMotionSample && now - _lastPlayerMotionTime < 0.10f)
             return;
         if (!TryGetPlayerPosition(out Vector3 playerPosition))
         {
@@ -1895,7 +1903,6 @@ public sealed partial class Plugin : BasePlugin
             return;
         }
 
-        float now = Time.time;
         if (!_hasPlayerMotionSample)
         {
             _lastPlayerMotionPosition = playerPosition;
@@ -2194,6 +2201,7 @@ public sealed partial class Plugin : BasePlugin
         [HarmonyPrefix]
         private static void FishingStartPrefix(uint groupId, Vector3 buoyPosition)
         {
+            using var cast = new Timer(Stage.Cast);
             CatchFlight.ScaledShadow = IntPtr.Zero;
             if (!_enabled.Value || _buildingPopulation || !CheckConditions(Time.time, true))
                 return;
